@@ -5,7 +5,7 @@ This repo keeps feature work and PR integration on Forgejo, but deployable Posti
 ## Target flow
 
 1. Work happens on Forgejo feature branches against `main`.
-2. The PR watcher merges approved pull requests to `main`.
+2. The review automation reviews each pull request. The separately privileged integrator then merges authorized pull requests to `main`; an approving review alone is not merge authorization.
 3. `main` is mirrored to GitHub.
 4. GitHub Actions runs the `Build` workflow for `main`.
 5. After build succeeds, GitHub publishes immutable multi-arch image tags:
@@ -16,7 +16,7 @@ This repo keeps feature work and PR integration on Forgejo, but deployable Posti
 
 ## Reload after a merge
 
-Nothing rebuilds or restarts Postiz automatically when a pull request merges.
+A merge to `main` triggers the GitHub image build and publish (steps 4 and 5). It does not rebuild or restart the running local stack, and it does not deploy a new image to any host.
 
 - **Local stack:** Postiz is the optional `postiz` Compose profile in `juston-deploy-local`, built from this checkout. Run `make postiz-up` there to rebuild and restart it.
 - **Deployed hosts:** they run promoted images only (steps 5 to 7 above). A merge to `main` does not change a running host until an image is promoted and deployed.
