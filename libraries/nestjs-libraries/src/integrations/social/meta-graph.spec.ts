@@ -134,6 +134,72 @@ describe.each([
   });
 });
 
+describe('Instagram account selection', () => {
+  const pageId = '9912345678901234567';
+  const id = '17841234567890123';
+
+  it.each([
+    { pageId: '', id },
+    { pageId: 'page/name', id },
+    { pageId, id: 'account?fields=name' },
+    { pageId, id: '123\n' },
+    { pageId: undefined, id },
+    { pageId, id: 123 },
+    { pageId, id: ['123'] },
+  ])('rejects invalid IDs before contacting Meta (%j)', async (data) => {
+    const provider = new InstagramProvider();
+    await expect(
+      provider.fetchPageInformation(
+        'test',
+        data as { pageId: string; id: string }
+      )
+    ).rejects.toMatchObject({ status: 400 });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('preserves long decimal IDs and encodes the token in both lookups', async () => {
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(Response.json({ access_token: 'page-token' }))
+      .mockResolvedValueOnce(
+        Response.json({
+          id,
+          name: 'Reviewer',
+          profile_picture_url: 'https://example.org/photo',
+          username: 'reviewer',
+        })
+      );
+    const token = 'a+b&c=#d';
+    const result = await new InstagramProvider().fetchPageInformation(
+      token + '___user-token',
+      { pageId, id }
+    );
+    expect(result).toEqual({
+      id,
+      name: 'Reviewer',
+      picture: 'https://example.org/photo',
+      username: 'reviewer',
+      access_token: 'page-token___' + token,
+    });
+    expect(paths(request.mock.calls)).toEqual([
+      graph + '/' + pageId,
+      graph + '/' + id,
+    ]);
+    expect(
+      request.mock.calls.map(([input, options]) => {
+        const url = new URL(String(input));
+        expect(options?.redirect).toBe('error');
+        expect(url.hash).toBe('');
+        expect(url.searchParams.getAll('access_token')).toEqual([token]);
+        return url.searchParams.get('fields');
+      })
+    ).toEqual([
+      'access_token,name,picture.type(large)',
+      'username,name,profile_picture_url',
+    ]);
+  });
+});
+
 it('publishes Facebook feed posts and follow-up comments on v24.0', async () => {
   const provider = new FacebookProvider();
   const request = jest
