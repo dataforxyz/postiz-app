@@ -13,6 +13,7 @@ import {
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { InstagramDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/instagram.dto';
+import { BadRequestException } from '@nestjs/common';
 import { Integration } from '@prisma/client';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
@@ -23,6 +24,18 @@ import {
   FACEBOOK_LOGIN,
   META_GRAPH_VERSION,
 } from './meta-graph';
+
+function accountLookupUrl(id: string, fields: string, accessToken: string) {
+  // Meta IDs are decimal strings and can exceed Number.MAX_SAFE_INTEGER.
+  if (typeof id !== 'string' || !/^[0-9]+$/.test(id)) {
+    throw new BadRequestException('Invalid Meta account ID');
+  }
+  const url = new URL(FACEBOOK_GRAPH);
+  url.pathname += '/' + encodeURIComponent(id);
+  url.searchParams.set('fields', fields);
+  url.searchParams.set('access_token', accessToken);
+  return url;
+}
 
 @Rules(
   "Instagram should have at least one attachment, if it's a story, it can have only one picture"
@@ -579,17 +592,24 @@ export class InstagramProvider
     token: string,
     data: { pageId: string; id: string }
   ) {
-    const [accessToken, userToken] = token.split('___');
-    const { access_token, ...all } = await (
-      await fetch(
-        `${FACEBOOK_GRAPH}/${data.pageId}?fields=access_token,name,picture.type(large)&access_token=${accessToken}`
-      )
+    const [accessToken] = token.split('___');
+    // Validate the entire selection before sending either request.
+    const page = accountLookupUrl(
+      data?.pageId,
+      'access_token,name,picture.type(large)',
+      accessToken
+    );
+    const profile = accountLookupUrl(
+      data?.id,
+      'username,name,profile_picture_url',
+      accessToken
+    );
+    const { access_token } = await (
+      await fetch(page, { redirect: 'error' })
     ).json();
 
     const { id, name, profile_picture_url, username } = await (
-      await fetch(
-        `${FACEBOOK_GRAPH}/${data.id}?fields=username,name,profile_picture_url&access_token=${accessToken}`
-      )
+      await fetch(profile, { redirect: 'error' })
     ).json();
 
     return {
