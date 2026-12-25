@@ -833,7 +833,14 @@ importers:
 
   apps/frontend: {}
 
-  apps/orchestrator: {}
+  apps/orchestrator:
+    dependencies:
+      dotenv:
+        specifier: 16.6.1
+        version: 16.6.1
+      dotenv-expand:
+        specifier: 10.0.0
+        version: 10.0.0
 
   apps/sdk:
     dependencies:
