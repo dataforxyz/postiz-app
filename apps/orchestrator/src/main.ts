@@ -18,5 +18,9 @@ async function bootstrap() {
   console.log(`Orchestrator health check listening on port ${port}`);
 }
 
-
-bootstrap();
+bootstrap().catch(() => {
+  // A failed Nest lifecycle hook can leave open handles. Let PM2 retry
+  // the entire worker initialization instead of leaving a live process.
+  console.error('Orchestrator startup failed');
+  process.exit(1);
+});
