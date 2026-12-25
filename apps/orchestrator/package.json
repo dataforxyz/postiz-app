@@ -6,7 +6,7 @@
     "dev": "dotenv -e ../../.env -- nest start --watch --entryFile=./apps/orchestrator/src/main",
     "build": "cross-env NODE_ENV=production nest build",
     "start": "dotenv -e ../../.env -- node --experimental-require-module ./dist/apps/orchestrator/src/main.js",
-    "pm2": "dotenv -e ../../.env -- pm2 start ./dist/apps/orchestrator/src/main.js --name orchestrator --node-args=--experimental-require-module --restart-delay 5000 --kill-timeout 35000"
+    "pm2": "DOTENV_CONFIG_PATH=../../.env pm2 start ./dist/apps/orchestrator/src/main.js --name orchestrator --node-args=\"--experimental-require-module --require=dotenv-expand/config\" --restart-delay 5000 --kill-timeout 35000"
   },
   "keywords": [],
   "author": "",

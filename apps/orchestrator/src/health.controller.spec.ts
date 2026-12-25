@@ -1,4 +1,4 @@
-import { NativeConnection } from '@temporalio/worker';
+import { NativeConnection, TransportError } from '@temporalio/worker';
 import {
   TEMPORAL_MODULE_OPTIONS,
   TemporalDiscoveryService,
@@ -9,6 +9,7 @@ import {
 import type { Response } from 'express';
 import { getTemporalModule } from '@gitroom/nestjs-libraries/temporal/temporal.module';
 import { HealthController } from './health.controller';
+import { startupFailure } from './startup-failure';
 
 jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
   socialIntegrationList: [{ identifier: 'facebook' }],
@@ -91,5 +92,30 @@ describe('Orchestrator readiness', () => {
     expect(describeNamespace).toHaveBeenCalledWith({ namespace: 'test' });
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith({ status: 'ok' });
+  });
+});
+
+describe('Startup diagnostics', () => {
+  it('distinguishes Temporal and port failures without exposing error messages', () => {
+    expect(
+      startupFailure(new TransportError('sensitive connection details'))
+    ).toBe('Temporal transport failure');
+    expect(
+      startupFailure(
+        Object.assign(new Error('private hostname'), { code: 'EADDRINUSE' })
+      )
+    ).toBe('EADDRINUSE');
+  });
+
+  it('drops untrusted error fields and non-error rejections', () => {
+    for (const error of [
+      Object.assign(new Error('private message'), { code: 'private value' }),
+      'private rejection',
+      null,
+    ]) {
+      expect(startupFailure(error)).toBe(
+        'Nest application initialization failed'
+      );
+    }
   });
 });
