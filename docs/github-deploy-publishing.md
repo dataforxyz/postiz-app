@@ -5,7 +5,7 @@ This repo keeps feature work and PR integration on Forgejo, but deployable Posti
 ## Target flow
 
 1. Work happens on Forgejo feature branches against `main`.
-2. The integrator merges preview/release work to `main`.
+2. The review automation reviews each pull request. The separately privileged integrator then merges authorized pull requests to `main`; an approving review alone is not merge authorization.
 3. `main` is mirrored to GitHub.
 4. GitHub Actions runs the `Build` workflow for `main`.
 5. After build succeeds, GitHub publishes immutable multi-arch image tags:
@@ -13,6 +13,15 @@ This repo keeps feature work and PR integration on Forgejo, but deployable Posti
    - `ghcr.io/<github-owner>/postiz-app:sha-<short>`
 6. A manual promotion retags an already-published SHA image to `staging` or `prod`.
 7. Deploy hosts pull only promoted tags. They must not build images during deploy.
+
+## Reload after a merge
+
+A merge to `main` triggers the GitHub image build and publish (steps 4 and 5). It does not rebuild or restart the running local stack, and it does not deploy a new image to any host.
+
+- **Local stack:** Postiz is the optional `postiz` Compose profile in `juston-deploy-local`, built from this checkout. Run `make postiz-up` there to rebuild and restart it.
+- **Deployed hosts:** they run promoted images only (steps 5 to 7 above). A merge to `main` does not change a running host until an image is promoted and deployed.
+
+The earlier cron pair, `scripts/auto_integrate_dev_prs.py` and `scripts/reload_on_merge.sh`, is retired and removed. It merged into `dev/all-open-prs-preview`, a branch that no longer exists, and rebuilt a host-run Postiz under the `/home/dev` paths of the GCP dev VM. Its cron entries were installed only by that VM's startup template in `juston-deploy-dev`, and that environment is shut down.
 
 ## Required GitHub configuration
 
