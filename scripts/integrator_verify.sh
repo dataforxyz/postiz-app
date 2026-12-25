@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# integrator_verify.sh — pnpm verify pipeline for the postiz-app auto-integrator.
+# integrator_verify.sh — pnpm verify pipeline for postiz-app.
 #
-# Called by auto_integrate_dev_prs.py with the scratch worktree directory as
+# Called by the release sync tooling with the scratch worktree directory as
 # the first argument (required).
 #
 # Steps (in order, fail-fast):
