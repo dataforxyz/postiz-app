@@ -16,6 +16,7 @@ module.exports = {
     ],
   },
   testMatch: [
+    '<rootDir>/apps/orchestrator/src/bootstrap.spec.ts',
     '<rootDir>/apps/orchestrator/src/health.controller.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/api-tokens/api-token.service.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/posts.service.spec.ts',
