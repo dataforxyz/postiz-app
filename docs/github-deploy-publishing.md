@@ -25,18 +25,15 @@ The earlier cron pair, `scripts/auto_integrate_dev_prs.py` and `scripts/reload_o
 
 ## Upgrading the orchestrator to direct Node supervision
 
-Recreate the Postiz container with the promoted image for the first upgrade.
-This retires the old `pnpm` launcher and its child processes together. A
-`pm2 restart orchestrator` on the old entry keeps the old executable.
+Recreate the Postiz container with the promoted image. Stop the old
+container before starting the new one so the legacy `pnpm` launcher and
+all its children retire together. A detached child can keep polling
+Temporal and serving the health port after PM2 loses track of it.
 
-For a worker-only rollout on an existing daemon, run
-`pnpm --filter ./apps/orchestrator run pm2` from the built release root.
-Before removing an existing orchestrator entry, the launcher checks that
-both the full `ps` snapshot and the Linux `ps --ppid` lookup identify a
-known child process. If either check fails, it leaves the entry running.
-Recreate the container in that case or if an orphaned worker still owns
-the health port. A successful worker-only rollout leaves other PM2 services
-running.
+Both the root and worker startup commands refuse to replace an existing
+orchestrator registration. Do not delete that entry to bypass the check.
+Use container recreation for upgrades. After migration, an operator can
+restart the existing Node worker with `pm2 restart orchestrator`.
 
 Verify that `pm2 describe orchestrator` shows one entry with a script path
 ending in `dist/apps/orchestrator/src/main.js`. Check that `/health/status`

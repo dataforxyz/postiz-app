@@ -1,13 +1,15 @@
-import { initializeSentry } from '@gitroom/nestjs-libraries/sentry/initialize.sentry';
-initializeSentry('orchestrator', true);
-import 'source-map-support/register';
-import dayjs from 'dayjs';
-import utc from 'dayjs/plugin/utc';
-dayjs.extend(utc);
-
-import { AppModule } from '@gitroom/orchestrator/app.module';
 import { startOrchestrator } from './bootstrap';
-import * as dns from 'node:dns';
-dns.setDefaultResultOrder('ipv4first');
 
-void startOrchestrator(AppModule, process.env.ORCHESTRATOR_PORT || 3002);
+void startOrchestrator(async () => {
+  const { initializeSentry } = await import(
+    '../../../libraries/nestjs-libraries/src/sentry/initialize.sentry'
+  );
+  initializeSentry('orchestrator', true);
+  await import('source-map-support/register');
+  const { default: dayjs } = await import('dayjs');
+  const { default: utc } = await import('dayjs/plugin/utc');
+  dayjs.extend(utc);
+  const dns = await import('node:dns');
+  dns.setDefaultResultOrder('ipv4first');
+  return (await import('./app.module')).AppModule;
+});
