@@ -39,7 +39,10 @@ export function runBootstrap(
     }
     startOrchestrator(async () => {
       if (process.argv[1] === 'load') throw new Error('private-import-detail');
-      if (process.argv[1] === 'success') console.log(process.env.TEMPORAL_ADDRESS);
+      if (process.argv[1] === 'success') {
+        require('node:assert/strict').equal(process.env.TEMPORAL_API_KEY, 'abc$def');
+        console.log(process.env.TEMPORAL_ADDRESS);
+      }
       return TestModule;
     }).then(async (app) => {
       Logger.log('runtime-logging-restored');
@@ -61,6 +64,8 @@ export function runBootstrap(
           PATH: process.env.PATH,
           NODE_ENV: 'test',
           ORCHESTRATOR_PORT: '0',
+          // dotenv-cli expects literal dollar signs to be escaped.
+          TEMPORAL_API_KEY: 'abc\\$def',
           TEMPORAL_HOST: 'temporal.test',
           TEMPORAL_ADDRESS: '${TEMPORAL_HOST}:7233',
         },

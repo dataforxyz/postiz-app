@@ -35,6 +35,10 @@ orchestrator registration. Do not delete that entry to bypass the check.
 Use container recreation for upgrades. After migration, an operator can
 restart the existing Node worker with `pm2 restart orchestrator`.
 
+As with the previous `dotenv-cli` launcher, inherited values and values from
+`.env` support variable expansion. For a literal dollar sign, pass `\$` to
+the worker after any shell or Compose interpolation.
+
 Verify that `pm2 describe orchestrator` shows one entry with a script path
 ending in `dist/apps/orchestrator/src/main.js`. Check that `/health/status`
 returns HTTP 200 on the configured worker port (default 3002) and confirm
