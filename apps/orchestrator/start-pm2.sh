@@ -11,9 +11,13 @@ fi
 pm2 ping >/dev/null
 ids=$(pm2 id orchestrator --no-color)
 if [ "$ids" != '[]' ]; then
-  # Without ps, PM2 can kill pnpm but leave its child polling and listening.
-  if ! ps -e -o pid=,ppid= >/dev/null 2>&1; then
-    echo "PM2 needs ps to replace the orchestrator process tree. Recreate the Postiz container." >&2
+  # PM2 versions use either a process snapshot or a per-parent lookup.
+  # Both must find this shell under its parent before we retire pnpm.
+  if ! snapshot=$(ps -e -o pid=,ppid= 2>/dev/null) ||
+     ! printf '%s\n' "$snapshot" | grep -Eq "^[[:space:]]*$$[[:space:]]+${PPID}[[:space:]]*$" ||
+     ! children=$(ps -o pid --no-headers --ppid "$PPID" 2>/dev/null) ||
+     ! printf '%s\n' "$children" | grep -Eq "^[[:space:]]*$$[[:space:]]*$"; then
+    echo "Cannot verify PM2 process-tree lookup. Recreate the Postiz container." >&2
     exit 1
   fi
   # PM2 matches scripts by path. Retire the old pnpm entry before starting

@@ -29,12 +29,14 @@ Recreate the Postiz container with the promoted image for the first upgrade.
 This retires the old `pnpm` launcher and its child processes together. A
 `pm2 restart orchestrator` on the old entry keeps the old executable.
 
-For a worker-only rollout on an existing daemon, first verify that PM2 can
-use `ps` to stop the old process tree. If `ps` is unavailable or an orphaned
-worker still owns the health port, recreate the container. On a host with
-process-tree support, run `pnpm --filter ./apps/orchestrator run pm2` from
-the built release root. The launcher removes the named orchestrator entry
-before registering the Node worker. Other PM2 services stay running.
+For a worker-only rollout on an existing daemon, run
+`pnpm --filter ./apps/orchestrator run pm2` from the built release root.
+Before removing an existing orchestrator entry, the launcher checks that
+both the full `ps` snapshot and the Linux `ps --ppid` lookup identify a
+known child process. If either check fails, it leaves the entry running.
+Recreate the container in that case or if an orphaned worker still owns
+the health port. A successful worker-only rollout leaves other PM2 services
+running.
 
 Verify that `pm2 describe orchestrator` shows one entry with a script path
 ending in `dist/apps/orchestrator/src/main.js`. Check that `/health/status`
