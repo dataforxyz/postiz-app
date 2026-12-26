@@ -6,6 +6,7 @@
     "dev": "nest start --watch --entryFile=./apps/orchestrator/src/main",
     "build": "cross-env NODE_ENV=production nest build",
     "start": "node --experimental-require-module ./dist/apps/orchestrator/src/main.js",
+    "test:startup": "jest --config ../../jest.codex.config.cjs --runInBand --testMatch '**/apps/orchestrator/test/bootstrap.*.spec.ts'",
     "pm2": "sh ./start-pm2.sh"
   },
   "keywords": [],
