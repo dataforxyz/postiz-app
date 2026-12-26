@@ -35,12 +35,18 @@ orchestrator registration. Do not delete that entry to bypass the check.
 Use container recreation for upgrades. After migration, an operator can
 restart the existing Node worker with `pm2 restart orchestrator`.
 
+The PM2 launcher requires `process.execve` (Linux Node 22.15 or newer in
+the 22.x series). The image uses Node 22.23.4. On each retry the launcher
+loads the environment and replaces itself with the worker under the same
+PID. This makes startup settings such as `NODE_EXTRA_CA_CERTS` available
+when Node initializes TLS.
+
 As with the previous `dotenv-cli` launcher, inherited values and values from
 `.env` support variable expansion. For a literal dollar sign, pass `\$` to
 the worker after any shell or Compose interpolation.
 
 Verify that `pm2 describe orchestrator` shows one entry with a script path
-ending in `dist/apps/orchestrator/src/main.js`. Check that `/health/status`
+ending in `apps/orchestrator/launch.cjs`. Check that `/health/status`
 returns HTTP 200 on the configured worker port (default 3002) and confirm
 that the assigned Temporal task queues have active pollers.
 

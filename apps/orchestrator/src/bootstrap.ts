@@ -6,11 +6,6 @@ export async function startOrchestrator(
 ) {
   let describeFailure: ((error: unknown) => string) | undefined;
   try {
-    // Match dotenv-cli on every attempt, including references inherited
-    // from the container when there is no .env file.
-    (await import('dotenv')).config({ path: '../../.env' });
-    (await import('dotenv-expand')).expand({ parsed: process.env });
-
     const appModule = await loadApplication();
     const { ConsoleLogger } = await import('@nestjs/common');
     const { NestFactory } = await import('@nestjs/core');

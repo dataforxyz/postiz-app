@@ -16,3 +16,9 @@ describe('Orchestrator startup logs', () => {
     }
   );
 });
+
+it('loads extra CAs from .env before Node starts under the supervised PID', () => {
+  const { pid, status, output } = runBootstrap('tls');
+  expect(status).toBe(0);
+  expect(output.trim()).toBe(String(pid));
+});
