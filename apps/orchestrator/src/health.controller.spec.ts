@@ -1,3 +1,4 @@
+import { Client } from '@temporalio/client';
 import { NativeConnection, TransportError } from '@temporalio/worker';
 import {
   TEMPORAL_MODULE_OPTIONS,
@@ -46,12 +47,11 @@ describe('Temporal startup', () => {
 });
 
 describe('Orchestrator readiness', () => {
+  // Exercise the SDK's real deadline handling, stubbing only the network call.
+  const client = new Client({ namespace: 'test' });
   const describeNamespace = jest.fn();
-  const client = {
-    workflowService: { describeNamespace },
-    options: { namespace: 'test' },
-    withDeadline: (_deadline: number, run: () => unknown) => run(),
-  };
+  client.workflowService.describeNamespace = describeNamespace;
+  afterAll(() => client.connection.close());
 
   async function check(health: Record<string, boolean>, connected = true) {
     const workers = new Map(
@@ -88,7 +88,12 @@ describe('Orchestrator readiness', () => {
   });
 
   it('accepts a healthy split worker without a local main queue', async () => {
+    const deadline = jest.spyOn(client.connection, 'withDeadline');
     const res = await check({ facebook: true });
+    expect(deadline).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.any(Function)
+    );
     expect(describeNamespace).toHaveBeenCalledWith({ namespace: 'test' });
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith({ status: 'ok' });
