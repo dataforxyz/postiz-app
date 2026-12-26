@@ -1,34 +1,32 @@
 import { Controller, Get, Res } from '@nestjs/common';
 import { Response } from 'express';
-import { Connection } from '@temporalio/client';
+import { TemporalService } from 'nestjs-temporal-core';
 
 @Controller('health')
 export class HealthController {
+  constructor(private readonly temporal: TemporalService) {}
+
   @Get('/status')
   async getHealthStatus(@Res() res: Response) {
-    let connection: Connection | undefined;
     try {
-      const address = process.env.TEMPORAL_ADDRESS || 'localhost:7233';
-      connection = await Connection.connect({
-        address,
-        ...(process.env.TEMPORAL_TLS === 'true' ? { tls: true } : {}),
-        ...(process.env.TEMPORAL_API_KEY
-          ? { apiKey: process.env.TEMPORAL_API_KEY }
-          : {}),
-      });
+      const workers = this.temporal.getAllWorkers()?.workers;
+      const client = this.temporal.client.getRawClient();
+      if (
+        !client ||
+        !workers?.size ||
+        Array.from(workers.values()).some((worker) => !worker.isHealthy)
+      ) {
+        return res.status(500).json({ status: 'error' });
+      }
 
-      const namespace = process.env.TEMPORAL_NAMESPACE || 'default';
-      await Promise.race([
-        connection.workflowService.describeNamespace({ namespace }),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('timeout')), 10000)
-        ),
-      ]);
+      await client.withDeadline(Date.now() + 10000, () =>
+        client.workflowService.describeNamespace({
+          namespace: client.options.namespace,
+        })
+      );
       return res.status(200).json({ status: 'ok' });
     } catch {
       return res.status(500).json({ status: 'error' });
-    } finally {
-      await connection?.close().catch(() => {});
     }
   }
 }
