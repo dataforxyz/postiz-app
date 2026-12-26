@@ -4,6 +4,15 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { rootCertificates } from 'node:tls';
 
+// The repository supports Node 22.12, before the Linux PM2 launcher's
+// process.execve API was available. Keep readiness tests independent of it.
+export const itWithExecve =
+  process.platform === 'linux' &&
+  'execve' in process &&
+  typeof process.execve === 'function'
+    ? it
+    : it.skip;
+
 // Run Nest's actual exception handler and HTTP error listener in a separate
 // process so we can inspect both streams, including logs before the catch.
 export function runBootstrap(

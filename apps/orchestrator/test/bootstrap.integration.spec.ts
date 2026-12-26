@@ -1,7 +1,7 @@
-import { runBootstrap } from './run-bootstrap';
+import { itWithExecve, runBootstrap } from './run-bootstrap';
 
 describe('Orchestrator startup logs', () => {
-  it.each([
+  itWithExecve.each([
     ['config', 'Worker initialization failed'],
     ['load', 'Worker initialization failed'],
     ['init', 'Nest application initialization failed'],
@@ -17,8 +17,11 @@ describe('Orchestrator startup logs', () => {
   );
 });
 
-it('loads extra CAs from .env before Node starts under the supervised PID', () => {
-  const { pid, status, output } = runBootstrap('tls');
-  expect(status).toBe(0);
-  expect(output.trim()).toBe(String(pid));
-});
+itWithExecve(
+  'loads extra CAs from .env before Node starts under the supervised PID',
+  () => {
+    const { pid, status, output } = runBootstrap('tls');
+    expect(status).toBe(0);
+    expect(output.trim()).toBe(String(pid));
+  }
+);
