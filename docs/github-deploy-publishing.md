@@ -23,6 +23,24 @@ A merge to `main` triggers the GitHub image build and publish (steps 4 and 5). I
 
 The earlier cron pair, `scripts/auto_integrate_dev_prs.py` and `scripts/reload_on_merge.sh`, is retired and removed. It merged into `dev/all-open-prs-preview`, a branch that no longer exists, and rebuilt a host-run Postiz under the `/home/dev` paths of the GCP dev VM. Its cron entries were installed only by that VM's startup template in `juston-deploy-dev`, and that environment is shut down.
 
+## Upgrading the orchestrator to direct Node supervision
+
+Recreate the Postiz container with the promoted image for the first upgrade.
+This retires the old `pnpm` launcher and its child processes together. A
+`pm2 restart orchestrator` on the old entry keeps the old executable.
+
+For a worker-only rollout on an existing daemon, first verify that PM2 can
+use `ps` to stop the old process tree. If `ps` is unavailable or an orphaned
+worker still owns the health port, recreate the container. On a host with
+process-tree support, run `pnpm --filter ./apps/orchestrator run pm2` from
+the built release root. The launcher removes the named orchestrator entry
+before registering the Node worker. Other PM2 services stay running.
+
+Verify that `pm2 describe orchestrator` shows one entry with a script path
+ending in `dist/apps/orchestrator/src/main.js`. Check that `/health/status`
+returns HTTP 200 on the configured worker port (default 3002) and confirm
+that the assigned Temporal task queues have active pollers.
+
 ## Required GitHub configuration
 
 - Packages write permission for GitHub Actions.
