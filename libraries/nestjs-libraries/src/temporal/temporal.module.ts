@@ -37,6 +37,9 @@ export const getTemporalModule = (
     logLevel: 'error',
     ...(isWorkers
       ? {
+          // Otherwise a refused connection silently starts an empty worker
+          // manager that never polls, even after Temporal comes online.
+          allowConnectionFailure: false,
           workers: [
             { identifier: 'main', maxConcurrentJob: undefined },
             ...socialIntegrationList,
