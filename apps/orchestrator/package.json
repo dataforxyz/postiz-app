@@ -6,9 +6,14 @@
     "dev": "dotenv -e ../../.env -- nest start --watch --entryFile=./apps/orchestrator/src/main",
     "build": "cross-env NODE_ENV=production nest build",
     "start": "dotenv -e ../../.env -- node --experimental-require-module ./dist/apps/orchestrator/src/main.js",
-    "pm2": "pm2 start pnpm --name orchestrator -- start"
+    "test:startup": "jest --config ../../jest.codex.config.cjs --runInBand --testMatch '**/apps/orchestrator/test/bootstrap.*.spec.ts'",
+    "pm2": "sh ./start-pm2.sh"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "dotenv": "16.6.1",
+    "dotenv-expand": "10.0.0"
+  }
 }

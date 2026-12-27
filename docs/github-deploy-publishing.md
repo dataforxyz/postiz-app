@@ -23,6 +23,33 @@ A merge to `main` triggers the GitHub image build and publish (steps 4 and 5). I
 
 The earlier cron pair, `scripts/auto_integrate_dev_prs.py` and `scripts/reload_on_merge.sh`, is retired and removed. It merged into `dev/all-open-prs-preview`, a branch that no longer exists, and rebuilt a host-run Postiz under the `/home/dev` paths of the GCP dev VM. Its cron entries were installed only by that VM's startup template in `juston-deploy-dev`, and that environment is shut down.
 
+## Upgrading the orchestrator to direct Node supervision
+
+Recreate the Postiz container with the promoted image. Stop the old
+container before starting the new one so the legacy `pnpm` launcher and
+all its children retire together. A detached child can keep polling
+Temporal and serving the health port after PM2 loses track of it.
+
+Both the root and worker startup commands refuse to replace an existing
+orchestrator registration. Do not delete that entry to bypass the check.
+Use container recreation for upgrades. After migration, an operator can
+restart the existing Node worker with `pm2 restart orchestrator`.
+
+The PM2 launcher requires `process.execve` (Linux Node 22.15 or newer in
+the 22.x series). The image uses Node 22.23.4. On each retry the launcher
+loads the environment and replaces itself with the worker under the same
+PID. This makes startup settings such as `NODE_EXTRA_CA_CERTS` available
+when Node initializes TLS.
+
+As with the previous `dotenv-cli` launcher, inherited values and values from
+`.env` support variable expansion. For a literal dollar sign, pass `\$` to
+the worker after any shell or Compose interpolation.
+
+Verify that `pm2 describe orchestrator` shows one entry with a script path
+ending in `apps/orchestrator/launch.cjs`. Check that `/health/status`
+returns HTTP 200 on the configured worker port (default 3002) and confirm
+that the assigned Temporal task queues have active pollers.
+
 ## Required GitHub configuration
 
 - Packages write permission for GitHub Actions.
