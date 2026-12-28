@@ -256,21 +256,25 @@ type IntegrationHealthInput = {
   updatedAt?: Date | string | null;
 };
 
+const NON_EXPIRING_PAGE_TOKEN_PROVIDERS = new Set(['facebook', 'instagram']);
+
 export function buildIntegrationAuthHealth(
   integration: IntegrationHealthInput
 ): IntegrationAuthHealth {
   const provider = (integration.providerIdentifier || '').toLowerCase();
-  const tokenExpiresAt = integration.tokenExpiration
-    ? new Date(integration.tokenExpiration)
-  : null;
-  const updatedAt = integration.updatedAt
-    ? new Date(integration.updatedAt)
-    : null;
-
   const nonOauth = NON_OAUTH_PROVIDERS.has(provider);
   const missingToken = !integration.token?.trim();
   const refreshFailed = !!integration.refreshNeeded;
   const midConnect = !!integration.inBetweenSteps;
+  const isNonExpiringPageToken =
+    NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider) && !midConnect;
+  const tokenExpiresAt =
+    !isNonExpiringPageToken && integration.tokenExpiration
+      ? new Date(integration.tokenExpiration)
+      : null;
+  const updatedAt = integration.updatedAt
+    ? new Date(integration.updatedAt)
+    : null;
 
   let needsReconnect = refreshFailed || missingToken || !!integration.disabled;
   let reconnectReason: IntegrationAuthHealth['reconnect_reason'] | undefined;

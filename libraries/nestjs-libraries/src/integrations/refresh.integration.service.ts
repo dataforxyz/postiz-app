@@ -55,7 +55,8 @@ export class RefreshIntegrationService {
 
   public async setBetweenSteps(integration: Integration, cause = '') {
     const newlySet = await this._integrationService.setBetweenRefreshSteps(
-      integration.id
+      integration.id,
+      integration.token
     );
     if (newlySet) {
       await this._integrationService.informAboutRefreshError(

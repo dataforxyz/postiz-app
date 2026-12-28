@@ -120,14 +120,6 @@ export class PostsService {
       return [];
     }
 
-    const integrationProvider = this._integrationManager.getSocialIntegration(
-      post.integration.providerIdentifier
-    );
-
-    if (!integrationProvider.missing) {
-      return [];
-    }
-
     const getIntegration = post.integration;
     if (
       !getIntegration ||
@@ -136,6 +128,14 @@ export class PostsService {
       getIntegration.inBetweenSteps ||
       getIntegration.refreshNeeded
     ) {
+      return [];
+    }
+
+    const integrationProvider = this._integrationManager.getSocialIntegration(
+      getIntegration.providerIdentifier
+    );
+
+    if (!integrationProvider?.missing) {
       return [];
     }
 
@@ -217,14 +217,6 @@ export class PostsService {
       return { missing: true };
     }
 
-    const integrationProvider = this._integrationManager.getSocialIntegration(
-      post.integration.providerIdentifier
-    );
-
-    if (!integrationProvider.postAnalytics) {
-      return [];
-    }
-
     const getIntegration = post.integration;
     if (
       !getIntegration ||
@@ -233,6 +225,14 @@ export class PostsService {
       getIntegration.inBetweenSteps ||
       getIntegration.refreshNeeded
     ) {
+      return [];
+    }
+
+    const integrationProvider = this._integrationManager.getSocialIntegration(
+      getIntegration.providerIdentifier
+    );
+
+    if (!integrationProvider?.postAnalytics) {
       return [];
     }
 

@@ -24,6 +24,8 @@ import {
   FACEBOOK_GRAPH,
   FACEBOOK_LOGIN,
   META_GRAPH_VERSION,
+  isMetaTokenExpiredOrRevoked,
+  parseMetaGraphError,
 } from './meta-graph';
 
 function accountLookupUrl(id: string, fields: string, accessToken: string) {
@@ -140,9 +142,12 @@ export class InstagramProvider
       };
     }
 
+    const metaError = parseMetaGraphError(body);
+
     if (
+      isMetaTokenExpiredOrRevoked(metaError) ||
       body.indexOf('REVOKED_ACCESS_TOKEN') > -1 ||
-      body.indexOf('"error_subcode":33') > -1
+      body.indexOf('Error validating access token') > -1
     ) {
       return {
         type: 'refresh-token' as const,
@@ -959,13 +964,13 @@ export class InstagramProvider
     const since = dayjs().subtract(date, 'day').unix();
 
     const { data, ...all } = await (
-      await fetch(
+      await this.fetch(
         `https://${type}/${META_GRAPH_VERSION}/${id}/insights?metric=follower_count,reach&access_token=${accessToken}&period=day&since=${since}&until=${until}`
       )
     ).json();
 
     const { data: data2, ...all2 } = await (
-      await fetch(
+      await this.fetch(
         `https://${type}/${META_GRAPH_VERSION}/${id}/insights?metric_type=total_value&metric=likes,views,comments,shares,saves,replies&access_token=${accessToken}&period=day&since=${since}&until=${until}`
       )
     ).json();
@@ -983,7 +988,7 @@ export class InstagramProvider
     );
 
     analytics.push(
-      ...data2.map((d: any) => ({
+      ...(data2?.map((d: any) => ({
         label: this.setTitle(d.name),
         percentageChange: 5,
         data: [
@@ -992,7 +997,7 @@ export class InstagramProvider
             date: dayjs().format('YYYY-MM-DD'),
           },
         ],
-      }))
+      })) || [])
     );
 
     return analytics;

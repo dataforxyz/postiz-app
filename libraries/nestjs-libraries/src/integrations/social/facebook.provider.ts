@@ -22,7 +22,12 @@ import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
-import { FACEBOOK_GRAPH, FACEBOOK_LOGIN } from './meta-graph';
+import {
+  FACEBOOK_GRAPH,
+  FACEBOOK_LOGIN,
+  isMetaTokenExpiredOrRevoked,
+  parseMetaGraphError,
+} from './meta-graph';
 
 @Rules(
   "Facebook posts can be text only, or include photos or a video. If it's a story, it must have at least one attachment (photo or video), and each media is published as a separate story."
@@ -70,8 +75,13 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
         value: string;
       }
     | undefined {
+    const metaError = parseMetaGraphError(body);
+
     // Access token validation errors - require re-authentication
-    if (body.indexOf('Error validating access token') > -1) {
+    if (
+      isMetaTokenExpiredOrRevoked(metaError) ||
+      body.indexOf('Error validating access token') > -1
+    ) {
       return {
         type: 'refresh-token' as const,
         value: 'Please re-authenticate your Facebook account',
@@ -209,7 +219,7 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
         value: 'Facebook return: No permission to publish the video',
       };
     }
-    if (body.indexOf('490') > -1) {
+    if (metaError?.error_subcode === 490) {
       return {
         type: 'refresh-token' as const,
         value: 'Access token expired, please re-authenticate',
@@ -777,7 +787,7 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     //   - page_total_media_view_unique: total unique views on the page's media (reach)
     //   - page_media_view: total media views, broken down between paid and organic
     const { data } = await (
-      await fetch(
+      await this.fetch(
         `${FACEBOOK_GRAPH}/${id}/insights?metric=page_total_media_view_unique,page_media_view,page_post_engagements,page_daily_follows&access_token=${accessToken}&period=day&since=${since}&until=${until}`
       )
     ).json();

@@ -202,7 +202,8 @@ export class IntegrationService {
     const newlyDisconnected =
       await this._integrationRepository.disconnectChannel(
         orgId,
-        integration.id
+        integration.id,
+        integration.token
       );
     if (newlyDisconnected) {
       await this.informAboutRefreshError(orgId, integration, err);
@@ -228,8 +229,11 @@ export class IntegrationService {
     return this._integrationRepository.refreshNeeded(org, id);
   }
 
-  async setBetweenRefreshSteps(id: string) {
-    return this._integrationRepository.setBetweenRefreshSteps(id);
+  async setBetweenRefreshSteps(id: string, expectedToken?: string) {
+    return this._integrationRepository.setBetweenRefreshSteps(
+      id,
+      expectedToken
+    );
   }
 
   async refreshTokens() {
@@ -238,7 +242,7 @@ export class IntegrationService {
       const provider = this._integrationManager.getSocialIntegration(
         integration.providerIdentifier
       );
-      if (provider.supportsTokenRefresh === false) {
+      if (!provider || provider.supportsTokenRefresh === false) {
         continue;
       }
 
@@ -343,6 +347,7 @@ export class IntegrationService {
       organizationId: org,
       name: getIntegrationInformation.name,
       inBetweenSteps: false,
+      refreshNeeded: false,
       token: getIntegrationInformation.access_token,
       profile: getIntegrationInformation.username,
       ...(provider.supportsTokenRefresh === false

@@ -239,11 +239,21 @@ describe('PostsService', () => {
     );
   });
 
-  it('checkPostAnalytics skips refresh and provider calls for already-refreshNeeded or disabled integrations', async () => {
+  it('checkPostAnalytics skips refresh and provider calls when integration is missing or unavailable', async () => {
     const postAnalytics = jest.fn();
     integrationManager.getSocialIntegration.mockReturnValue({
       postAnalytics,
     });
+
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'post-missing-int',
+      releaseId: '18084563420420528',
+      integrationId: 'int-1',
+      integration: null,
+    });
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-missing-int', 30)
+    ).resolves.toEqual([]);
 
     for (const overrides of [
       { refreshNeeded: true },
@@ -273,13 +283,18 @@ describe('PostsService', () => {
       ).resolves.toEqual([]);
     }
 
+    expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
     expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
     expect(postAnalytics).not.toHaveBeenCalled();
   });
 
-  it('checkPostAnalytics skips proactive refresh for non-refreshable page tokens and only refreshes once on RefreshToken error', async () => {
+  it('checkPostAnalytics skips proactive refresh for non-refreshable page tokens and bounds RefreshToken retry', async () => {
     const insights = [
-      { label: 'Views', percentageChange: 0, data: [{ total: '172', date: '2026-12-28' }] },
+      {
+        label: 'Views',
+        percentageChange: 0,
+        data: [{ total: '172', date: '2026-12-28' }],
+      },
     ];
     const postAnalytics = jest.fn().mockResolvedValueOnce(insights);
     integrationManager.getSocialIntegration.mockReturnValue({
@@ -311,20 +326,23 @@ describe('PostsService', () => {
     expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
     expect(postAnalytics).toHaveBeenCalledTimes(1);
 
-    // If Meta genuinely rejects the token with RefreshToken, force-refresh is called once
-    // and does not infinitely recurse even if refresh fails.
-    postAnalytics.mockRejectedValueOnce(
+    // If refresh() returns a new token and the retried provider call STILL throws RefreshToken,
+    // recursion must stop after a single retry and preserve allowedIntegrationIds.
+    postAnalytics.mockRejectedValue(
       new RefreshToken('instagram', '{}', { message: 'REVOKED' } as any)
     );
-    refreshIntegrationService.refresh.mockResolvedValueOnce(false);
+    refreshIntegrationService.refresh.mockResolvedValueOnce({
+      accessToken: 'new-token',
+    });
 
     await expect(
       service.checkPostAnalytics('org-1', 'post-1', 30, false, ['int-1'])
     ).resolves.toEqual([]);
     expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(postAnalytics).toHaveBeenCalledTimes(3); // 1 initial success + 1 initial fail + 1 retried fail
   });
 
-  it('getMissingContent skips refreshNeeded integrations and does not recurse infinitely on RefreshToken', async () => {
+  it('getMissingContent skips unavailable integrations and bounds RefreshToken retry', async () => {
     const missing = jest.fn();
     integrationManager.getSocialIntegration.mockReturnValue({
       missing,
@@ -349,8 +367,40 @@ describe('PostsService', () => {
     await expect(service.getMissingContent('org-1', 'post-1')).resolves.toEqual(
       []
     );
+    expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
     expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
     expect(missing).not.toHaveBeenCalled();
+
+    // Active integration whose missing() throws RefreshToken even after refresh() returns a new token:
+    // retries at most once and respects allowedIntegrationIds.
+    missing.mockRejectedValue(
+      new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+    );
+    refreshIntegrationService.refresh.mockResolvedValueOnce({
+      accessToken: 'fresh-token',
+    });
+    postRepository.getPostById.mockResolvedValue({
+      id: 'post-2',
+      releaseId: 'missing',
+      integrationId: 'int-2',
+      integration: {
+        id: 'int-2',
+        providerIdentifier: 'youtube',
+        internalId: 'yt-1',
+        token: 'old-token',
+        tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    });
+
+    await expect(
+      service.getMissingContent('org-1', 'post-2', false, ['int-2'])
+    ).resolves.toEqual([]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(missing).toHaveBeenCalledTimes(2);
   });
 });
 

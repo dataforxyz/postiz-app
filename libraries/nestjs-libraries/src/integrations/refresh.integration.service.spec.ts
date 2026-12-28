@@ -39,7 +39,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
     }) as any;
 
   describe('IntegrationRepository atomic transition guards', () => {
-    it('disconnectChannel returns true only when transitioning refreshNeeded false -> true on non-deleted row', async () => {
+    it('disconnectChannel returns true only when transitioning refreshNeeded false -> true on matching non-disabled/non-deleted row', async () => {
       const updateMany = jest
         .fn()
         .mockResolvedValueOnce({ count: 1 })
@@ -53,27 +53,29 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         {} as any
       );
 
-      await expect(repo.disconnectChannel('org-1', 'int-1')).resolves.toBe(
-        true
-      );
+      await expect(
+        repo.disconnectChannel('org-1', 'int-1', 'tok-1')
+      ).resolves.toBe(true);
       expect(updateMany).toHaveBeenCalledWith({
         where: {
           id: 'int-1',
           organizationId: 'org-1',
           refreshNeeded: false,
+          disabled: false,
           deletedAt: null,
+          token: 'tok-1',
         },
         data: {
           refreshNeeded: true,
         },
       });
 
-      await expect(repo.disconnectChannel('org-1', 'int-1')).resolves.toBe(
-        false
-      );
+      await expect(
+        repo.disconnectChannel('org-1', 'int-1', 'tok-1')
+      ).resolves.toBe(false);
     });
 
-    it('setBetweenRefreshSteps returns true only when transitioning inBetweenSteps false -> true on non-deleted row', async () => {
+    it('setBetweenRefreshSteps returns true only when transitioning inBetweenSteps false -> true on matching non-disabled/non-deleted row', async () => {
       const updateMany = jest
         .fn()
         .mockResolvedValueOnce({ count: 1 })
@@ -87,19 +89,82 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         {} as any
       );
 
-      await expect(repo.setBetweenRefreshSteps('int-1')).resolves.toBe(true);
+      await expect(
+        repo.setBetweenRefreshSteps('int-1', 'tok-1')
+      ).resolves.toBe(true);
       expect(updateMany).toHaveBeenCalledWith({
         where: {
           id: 'int-1',
           inBetweenSteps: false,
+          disabled: false,
           deletedAt: null,
+          token: 'tok-1',
         },
         data: {
           inBetweenSteps: true,
         },
       });
 
-      await expect(repo.setBetweenRefreshSteps('int-1')).resolves.toBe(false);
+      await expect(
+        repo.setBetweenRefreshSteps('int-1', 'tok-1')
+      ).resolves.toBe(false);
+    });
+
+    it('needsToBeRefreshed excludes disabled integrations', async () => {
+      const findMany = jest.fn().mockResolvedValue([]);
+      const repo = new IntegrationRepository(
+        { model: { integration: { findMany } } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+
+      await repo.needsToBeRefreshed();
+
+      expect(findMany).toHaveBeenCalledWith({
+        where: expect.objectContaining({
+          inBetweenSteps: false,
+          disabled: false,
+          deletedAt: null,
+          refreshNeeded: false,
+        }),
+      });
+    });
+
+    it('updateIntegration clears refreshNeeded when re-selecting an existing disconnected page', async () => {
+      const integrationModel = {
+        findUnique: jest.fn().mockResolvedValue({ id: 'existing-page-row' }),
+        update: jest.fn().mockResolvedValue({ id: 'existing-page-row' }),
+      };
+      const postModel = {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      };
+      const repo = new IntegrationRepository(
+        { model: { integration: integrationModel } } as any,
+        { model: { post: postModel } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+
+      await repo.updateIntegration('temp-row', {
+        organizationId: 'org-1',
+        internalId: '17841459203796488',
+        inBetweenSteps: false,
+        token: 'new-page-token',
+      });
+
+      expect(integrationModel.update).toHaveBeenLastCalledWith({
+        where: { id: 'existing-page-row' },
+        data: expect.objectContaining({
+          disabled: false,
+          deletedAt: null,
+          refreshNeeded: false,
+        }),
+      });
     });
   });
 
@@ -148,7 +213,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       (integrationService as any)._refreshIntegrationService = refreshService;
     });
 
-    it('sends only one notification on failed refresh and zero on repeated calls', async () => {
+    it('sends only one notification on failed refresh and zero on repeated or stale-token calls', async () => {
       const provider = {
         refreshToken: jest.fn().mockResolvedValue({ accessToken: '' }),
       };
@@ -163,6 +228,11 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         false
       );
       expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(1);
+      expect(integrationRepository.disconnectChannel).toHaveBeenCalledWith(
+        'org-1',
+        'int-1',
+        'page-token___user-token'
+      );
       expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
       expect(notificationService.inAppNotification).toHaveBeenCalledWith(
         'org-1',
@@ -207,7 +277,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       expect(notificationService.inAppNotification).not.toHaveBeenCalled();
     });
 
-    it('setBetweenSteps notifies only once per inBetweenSteps transition', async () => {
+    it('setBetweenSteps passes token guard and notifies only once per inBetweenSteps transition', async () => {
       integrationRepository.setBetweenRefreshSteps
         .mockResolvedValueOnce(true)
         .mockResolvedValueOnce(false);
@@ -216,10 +286,18 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       await refreshService.setBetweenSteps(integration, 'reauth');
       await refreshService.setBetweenSteps(integration, 'reauth');
 
+      expect(integrationRepository.setBetweenRefreshSteps).toHaveBeenCalledWith(
+        'int-1',
+        'page-token___user-token'
+      );
       expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
     });
 
-    it('refreshTokens skips non-refreshable providers and continues past failed refreshes', async () => {
+    it('refreshTokens skips unknown and non-refreshable providers and continues past failed refreshes', async () => {
+      const unknownIntegration = makeIntegration({
+        id: 'unk-1',
+        providerIdentifier: 'deprecated-provider',
+      });
       const igIntegration = makeIntegration({
         id: 'ig-1',
         providerIdentifier: 'instagram',
@@ -234,6 +312,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       });
 
       integrationRepository.needsToBeRefreshed.mockResolvedValue([
+        unknownIntegration,
         igIntegration,
         liIntegration,
         ytIntegration,
@@ -258,6 +337,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
       integrationManager.getSocialIntegration.mockImplementation(
         (id: string) => {
+          if (id === 'deprecated-provider') return undefined;
           if (id === 'instagram') return igProvider;
           if (id === 'linkedin') return liProvider;
           return ytProvider;
@@ -270,7 +350,8 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(1);
       expect(integrationRepository.disconnectChannel).toHaveBeenCalledWith(
         'org-1',
-        'li-1'
+        'li-1',
+        'page-token___user-token'
       );
       expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
       expect(
@@ -278,8 +359,8 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).toHaveBeenCalledTimes(1);
     });
 
-    it('checkAnalytics skips unavailable integrations and avoids proactive refresh for non-refreshable page tokens', async () => {
-      const analytics = jest.fn().mockResolvedValue([
+    it('checkAnalytics skips unavailable integrations, avoids proactive refresh on page tokens, and bounds RefreshToken retry', async () => {
+      const analytics = jest.fn().mockResolvedValueOnce([
         { label: 'Views', percentageChange: 0, data: [] },
       ]);
       const igProvider = {
@@ -309,9 +390,50 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).resolves.toEqual([{ label: 'Views', percentageChange: 0, data: [] }]);
       expect(igProvider.refreshToken).not.toHaveBeenCalled();
       expect(analytics).toHaveBeenCalledTimes(1);
+
+      // When a refreshable provider succeeds refresh() but analytics STILL throws RefreshToken,
+      // recursion stops after a single retry and preserves allowedIds.
+      const ytAnalytics = jest
+        .fn()
+        .mockRejectedValue(
+          new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+        );
+      const ytProvider = {
+        refreshToken: jest.fn().mockResolvedValue({
+          accessToken: 'refreshed-access',
+          refreshToken: 'refreshed-refresh',
+          expiresIn: 3600,
+        }),
+        analytics: ytAnalytics,
+      };
+      integrationManager.getSocialIntegration.mockReturnValue(ytProvider);
+      integrationRepository.getIntegrationById.mockResolvedValue(
+        makeIntegration({
+          id: 'yt-1',
+          providerIdentifier: 'youtube',
+          tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+        })
+      );
+
+      await expect(
+        integrationService.checkAnalytics(
+          { id: 'org-1' } as any,
+          'yt-1',
+          '30',
+          false,
+          ['yt-1']
+        )
+      ).resolves.toEqual([]);
+      expect(ytProvider.refreshToken).toHaveBeenCalledTimes(1);
+      expect(ytAnalytics).toHaveBeenCalledTimes(2);
+      expect(integrationRepository.getIntegrationById).toHaveBeenLastCalledWith(
+        'org-1',
+        'yt-1',
+        ['yt-1']
+      );
     });
 
-    it('saveProviderPage clears tokenExpiration for non-refreshable page providers', async () => {
+    it('saveProviderPage clears refreshNeeded and tokenExpiration for non-refreshable page providers', async () => {
       const fetchPageInformation = jest.fn().mockResolvedValue({
         id: '17841459203796488',
         name: 'AI CDMX',
@@ -320,7 +442,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         username: 'cdmxai',
       });
       integrationRepository.getIntegrationById.mockResolvedValue(
-        makeIntegration({ inBetweenSteps: true })
+        makeIntegration({ inBetweenSteps: true, refreshNeeded: true })
       );
       integrationManager.getSocialIntegration.mockReturnValue({
         supportsTokenRefresh: false,
@@ -336,34 +458,96 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         'int-1',
         expect.objectContaining({
           inBetweenSteps: false,
+          refreshNeeded: false,
           tokenExpiration: null,
         })
       );
     });
   });
 
-  describe('InstagramProvider and FacebookProvider page-token flags and RefreshToken propagation', () => {
-    it('marks InstagramProvider and FacebookProvider as non-refreshable and rethrows RefreshToken in postAnalytics', async () => {
+  describe('Meta Graph error classification through real fetch + handleErrors', () => {
+    const originalFetch = global.fetch;
+
+    afterEach(() => {
+      global.fetch = originalFetch;
+    });
+
+    const mockHttpJsonResponse = (status: number, body: Record<string, any>) =>
+      ({
+        status,
+        text: async () => JSON.stringify(body),
+        json: async () => body,
+      }) as any;
+
+    it('does NOT treat missing Instagram object (code 100, subcode 33) as RefreshToken', async () => {
+      const ig = new InstagramProvider();
+      expect(ig.supportsTokenRefresh).toBe(false);
+
+      global.fetch = jest.fn().mockResolvedValue(
+        mockHttpJsonResponse(400, {
+          error: {
+            message:
+              "Unsupported get request. Object with ID '18084563420420528' does not exist",
+            type: 'GraphMethodException',
+            code: 100,
+            error_subcode: 33,
+          },
+        })
+      ) as any;
+
+      await expect(
+        ig.postAnalytics('ig-id', 'page___user', '18084563420420528', 30)
+      ).resolves.toEqual([]);
+    });
+
+    it('does NOT treat Facebook object ID containing 490 as RefreshToken', async () => {
+      const fb = new FacebookProvider();
+      expect(fb.supportsTokenRefresh).toBe(false);
+
+      global.fetch = jest.fn().mockResolvedValue(
+        mockHttpJsonResponse(400, {
+          error: {
+            message:
+              "Unsupported get request. Object with ID '123490567' does not exist",
+            type: 'GraphMethodException',
+            code: 100,
+            error_subcode: 33,
+          },
+        })
+      ) as any;
+
+      await expect(
+        fb.postAnalytics('fb-id', 'page-token', '123490567', 30)
+      ).resolves.toEqual([]);
+    });
+
+    it('propagates RefreshToken on genuine Meta OAuth code 190 (subcode 463) in postAnalytics and analytics', async () => {
       const ig = new InstagramProvider();
       const fb = new FacebookProvider();
 
-      expect(ig.supportsTokenRefresh).toBe(false);
-      expect(fb.supportsTokenRefresh).toBe(false);
-
-      const refreshErr = new RefreshToken(
-        'instagram',
-        '{}',
-        { message: 'REVOKED_ACCESS_TOKEN' } as any
-      );
-      jest.spyOn(ig, 'fetch').mockRejectedValue(refreshErr);
-      jest.spyOn(fb, 'fetch').mockRejectedValue(refreshErr);
+      global.fetch = jest.fn().mockResolvedValue(
+        mockHttpJsonResponse(400, {
+          error: {
+            message: 'Session has expired',
+            type: 'OAuthException',
+            code: 190,
+            error_subcode: 463,
+          },
+        })
+      ) as any;
 
       await expect(
         ig.postAnalytics('ig-id', 'page___user', 'media-1', 30)
-      ).rejects.toBe(refreshErr);
+      ).rejects.toBeInstanceOf(RefreshToken);
+      await expect(
+        ig.analytics('ig-id', 'page___user', 30)
+      ).rejects.toBeInstanceOf(RefreshToken);
       await expect(
         fb.postAnalytics('fb-id', 'page-token', 'post-1', 30)
-      ).rejects.toBe(refreshErr);
+      ).rejects.toBeInstanceOf(RefreshToken);
+      await expect(
+        fb.analytics('fb-id', 'page-token', 30)
+      ).rejects.toBeInstanceOf(RefreshToken);
     });
   });
 });

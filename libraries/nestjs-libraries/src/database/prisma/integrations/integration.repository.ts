@@ -189,17 +189,24 @@ export class IntegrationRepository {
         ...params,
         disabled: false,
         deletedAt: null,
+        refreshNeeded: false,
       },
     });
   }
 
-  async disconnectChannel(org: string, id: string): Promise<boolean> {
+  async disconnectChannel(
+    org: string,
+    id: string,
+    expectedToken?: string
+  ): Promise<boolean> {
     const result = await this._integration.model.integration.updateMany({
       where: {
         id,
         organizationId: org,
         refreshNeeded: false,
+        disabled: false,
         deletedAt: null,
+        ...(expectedToken ? { token: expectedToken } : {}),
       },
       data: {
         refreshNeeded: true,
@@ -337,18 +344,24 @@ export class IntegrationRepository {
           lte: dayjs().add(1, 'day').toDate(),
         },
         inBetweenSteps: false,
+        disabled: false,
         deletedAt: null,
         refreshNeeded: false,
       },
     });
   }
 
-  async setBetweenRefreshSteps(id: string): Promise<boolean> {
+  async setBetweenRefreshSteps(
+    id: string,
+    expectedToken?: string
+  ): Promise<boolean> {
     const result = await this._integration.model.integration.updateMany({
       where: {
         id,
         inBetweenSteps: false,
+        disabled: false,
         deletedAt: null,
+        ...(expectedToken ? { token: expectedToken } : {}),
       },
       data: {
         inBetweenSteps: true,
