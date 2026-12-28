@@ -24,6 +24,7 @@ import {
   BadRequestException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { PostsService } from './posts.service';
 
 describe('PostsService', () => {
@@ -36,7 +37,9 @@ describe('PostsService', () => {
   const integrationManager = {
     getSocialIntegration: jest.fn(),
   };
-  const integrationService = {};
+  const integrationService = {
+    disconnectChannel: jest.fn(),
+  };
   const mediaService = {};
   const shortLinkService = {};
   const openaiService = {};
@@ -54,7 +57,9 @@ describe('PostsService', () => {
       getWorkflowHandle,
     },
   };
-  const refreshIntegrationService = {};
+  const refreshIntegrationService = {
+    refresh: jest.fn(),
+  };
 
   let service: PostsService;
 
@@ -232,6 +237,120 @@ describe('PostsService', () => {
       'post-1',
       'ERROR'
     );
+  });
+
+  it('checkPostAnalytics skips refresh and provider calls for already-refreshNeeded or disabled integrations', async () => {
+    const postAnalytics = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({
+      postAnalytics,
+    });
+
+    for (const overrides of [
+      { refreshNeeded: true },
+      { disabled: true },
+      { deletedAt: new Date() },
+      { inBetweenSteps: true },
+    ]) {
+      postRepository.getPostById.mockResolvedValueOnce({
+        id: 'post-1',
+        releaseId: '18084563420420528',
+        integrationId: 'int-1',
+        integration: {
+          id: 'int-1',
+          providerIdentifier: 'instagram',
+          token: 'page-token',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+          ...overrides,
+        },
+      });
+
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+    }
+
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(postAnalytics).not.toHaveBeenCalled();
+  });
+
+  it('checkPostAnalytics skips proactive refresh for non-refreshable page tokens and only refreshes once on RefreshToken error', async () => {
+    const insights = [
+      { label: 'Views', percentageChange: 0, data: [{ total: '172', date: '2026-12-28' }] },
+    ];
+    const postAnalytics = jest.fn().mockResolvedValueOnce(insights);
+    integrationManager.getSocialIntegration.mockReturnValue({
+      supportsTokenRefresh: false,
+      postAnalytics,
+    });
+
+    const postRecord = {
+      id: 'post-1',
+      releaseId: '18084563420420528',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'instagram',
+        internalId: '17841459203796488',
+        token: 'page-token',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    };
+    postRepository.getPostById.mockResolvedValue(postRecord);
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-1', 30)
+    ).resolves.toEqual(insights);
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(postAnalytics).toHaveBeenCalledTimes(1);
+
+    // If Meta genuinely rejects the token with RefreshToken, force-refresh is called once
+    // and does not infinitely recurse even if refresh fails.
+    postAnalytics.mockRejectedValueOnce(
+      new RefreshToken('instagram', '{}', { message: 'REVOKED' } as any)
+    );
+    refreshIntegrationService.refresh.mockResolvedValueOnce(false);
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-1', 30, false, ['int-1'])
+    ).resolves.toEqual([]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('getMissingContent skips refreshNeeded integrations and does not recurse infinitely on RefreshToken', async () => {
+    const missing = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({
+      missing,
+    });
+
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'post-1',
+      releaseId: 'missing',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'instagram',
+        token: 'page-token',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        refreshNeeded: true,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    });
+
+    await expect(service.getMissingContent('org-1', 'post-1')).resolves.toEqual(
+      []
+    );
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(missing).not.toHaveBeenCalled();
   });
 });
 

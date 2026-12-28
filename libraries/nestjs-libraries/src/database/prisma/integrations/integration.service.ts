@@ -194,9 +194,19 @@ export class IntegrationService {
     }
   }
 
-  async disconnectChannel(orgId: string, integration: Integration) {
-    await this._integrationRepository.disconnectChannel(orgId, integration.id);
-    await this.informAboutRefreshError(orgId, integration);
+  async disconnectChannel(
+    orgId: string,
+    integration: Integration,
+    err = ''
+  ) {
+    const newlyDisconnected =
+      await this._integrationRepository.disconnectChannel(
+        orgId,
+        integration.id
+      );
+    if (newlyDisconnected) {
+      await this.informAboutRefreshError(orgId, integration, err);
+    }
   }
 
   async informAboutRefreshError(
@@ -228,19 +238,15 @@ export class IntegrationService {
       const provider = this._integrationManager.getSocialIntegration(
         integration.providerIdentifier
       );
+      if (provider.supportsTokenRefresh === false) {
+        continue;
+      }
 
       const data = await this.refreshToken(provider, integration.refreshToken!);
 
       if (!data) {
-        await this.informAboutRefreshError(
-          integration.organizationId,
-          integration
-        );
-        await this._integrationRepository.refreshNeeded(
-          integration.organizationId,
-          integration.id
-        );
-        return;
+        await this.disconnectChannel(integration.organizationId, integration);
+        continue;
       }
 
       const { refreshToken, accessToken, expiresIn } = data;
@@ -339,6 +345,9 @@ export class IntegrationService {
       inBetweenSteps: false,
       token: getIntegrationInformation.access_token,
       profile: getIntegrationInformation.username,
+      ...(provider.supportsTokenRefresh === false
+        ? { tokenExpiration: null }
+        : {}),
     });
 
     return { success: true };
@@ -361,7 +370,13 @@ export class IntegrationService {
       throw new Error('Invalid integration');
     }
 
-    if (getIntegration.type !== 'social') {
+    if (
+      getIntegration.type !== 'social' ||
+      getIntegration.deletedAt ||
+      getIntegration.disabled ||
+      getIntegration.inBetweenSteps ||
+      getIntegration.refreshNeeded
+    ) {
       return [];
     }
 
@@ -369,9 +384,14 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
+    const canProactivelyRefresh =
+      integrationProvider.supportsTokenRefresh !== false;
+
     if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
+      forceRefresh ||
+      (canProactivelyRefresh &&
+        Boolean(getIntegration.tokenExpiration) &&
+        dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
@@ -418,8 +438,8 @@ export class IntegrationService {
         );
         return loadAnalytics;
       } catch (e) {
-        if (e instanceof RefreshToken) {
-          return this.checkAnalytics(org, integration, date, true);
+        if (e instanceof RefreshToken && !forceRefresh) {
+          return this.checkAnalytics(org, integration, date, true, allowedIds);
         }
       }
     }

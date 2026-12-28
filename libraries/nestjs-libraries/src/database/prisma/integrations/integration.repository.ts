@@ -193,16 +193,19 @@ export class IntegrationRepository {
     });
   }
 
-  disconnectChannel(org: string, id: string) {
-    return this._integration.model.integration.update({
+  async disconnectChannel(org: string, id: string): Promise<boolean> {
+    const result = await this._integration.model.integration.updateMany({
       where: {
         id,
         organizationId: org,
+        refreshNeeded: false,
+        deletedAt: null,
       },
       data: {
         refreshNeeded: true,
       },
     });
+    return result.count > 0;
   }
 
   async createOrUpdateIntegration(
@@ -340,15 +343,18 @@ export class IntegrationRepository {
     });
   }
 
-  async setBetweenRefreshSteps(id: string) {
-    return this._integration.model.integration.update({
+  async setBetweenRefreshSteps(id: string): Promise<boolean> {
+    const result = await this._integration.model.integration.updateMany({
       where: {
         id,
+        inBetweenSteps: false,
+        deletedAt: null,
       },
       data: {
         inBetweenSteps: true,
       },
     });
+    return result.count > 0;
   }
   refreshNeeded(org: string, id: string) {
     return this._integration.model.integration.update({

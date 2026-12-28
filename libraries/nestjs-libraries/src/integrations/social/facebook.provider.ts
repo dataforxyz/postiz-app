@@ -8,6 +8,7 @@ import {
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import dayjs from 'dayjs';
 import {
+  RefreshToken,
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -30,6 +31,9 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
   identifier = 'facebook';
   name = 'Facebook Page';
   isBetweenSteps = true;
+  // Facebook Page Access Tokens acquired via fetchPageInformation do not expire
+  // on the 59-day user-token schedule, and refreshToken() is a no-op stub.
+  supportsTokenRefresh = false;
   scopes = [
     'pages_show_list',
     'business_management',
@@ -883,6 +887,9 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
 
       return result;
     } catch (err) {
+      if (err instanceof RefreshToken) {
+        throw err;
+      }
       console.error('Error fetching Facebook post analytics:', err);
       return [];
     }

@@ -128,11 +128,25 @@ export class PostsService {
       return [];
     }
 
-    const getIntegration = post.integration!;
+    const getIntegration = post.integration;
+    if (
+      !getIntegration ||
+      getIntegration.deletedAt ||
+      getIntegration.disabled ||
+      getIntegration.inBetweenSteps ||
+      getIntegration.refreshNeeded
+    ) {
+      return [];
+    }
+
+    const canProactivelyRefresh =
+      integrationProvider.supportsTokenRefresh !== false;
 
     if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
+      forceRefresh ||
+      (canProactivelyRefresh &&
+        Boolean(getIntegration.tokenExpiration) &&
+        dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
@@ -162,8 +176,13 @@ export class PostsService {
       );
     } catch (e) {
       console.log(e);
-      if (e instanceof RefreshToken) {
-        return this.getMissingContent(orgId, postId, true);
+      if (e instanceof RefreshToken && !forceRefresh) {
+        return this.getMissingContent(
+          orgId,
+          postId,
+          true,
+          allowedIntegrationIds
+        );
       }
     }
 
@@ -206,11 +225,25 @@ export class PostsService {
       return [];
     }
 
-    const getIntegration = post.integration!;
+    const getIntegration = post.integration;
+    if (
+      !getIntegration ||
+      getIntegration.deletedAt ||
+      getIntegration.disabled ||
+      getIntegration.inBetweenSteps ||
+      getIntegration.refreshNeeded
+    ) {
+      return [];
+    }
+
+    const canProactivelyRefresh =
+      integrationProvider.supportsTokenRefresh !== false;
 
     if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
+      forceRefresh ||
+      (canProactivelyRefresh &&
+        Boolean(getIntegration.tokenExpiration) &&
+        dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
@@ -258,8 +291,14 @@ export class PostsService {
       return loadAnalytics;
     } catch (e) {
       console.log(e);
-      if (e instanceof RefreshToken) {
-        return this.checkPostAnalytics(orgId, postId, date, true);
+      if (e instanceof RefreshToken && !forceRefresh) {
+        return this.checkPostAnalytics(
+          orgId,
+          postId,
+          date,
+          true,
+          allowedIntegrationIds
+        );
       }
     }
 
