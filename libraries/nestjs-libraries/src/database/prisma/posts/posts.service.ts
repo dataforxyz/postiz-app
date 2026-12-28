@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
+  ServiceUnavailableException,
   ValidationPipe,
 } from '@nestjs/common';
 import { PostsRepository } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.repository';
@@ -68,6 +70,7 @@ const isIntegrationAllowed = (
 
 @Injectable()
 export class PostsService {
+  private readonly logger = new Logger(PostsService.name);
   private storage = UploadFactory.createStorage();
   constructor(
     private _postRepository: PostsRepository,
@@ -799,58 +802,85 @@ export class PostsService {
     orgId: string,
     state: State
   ) {
-    try {
-      const workflows = this._temporalService.client
-        .getRawClient()
-        ?.workflow.list({
+    const rawClient = this._temporalService.client?.getRawClient();
+    if (rawClient) {
+      try {
+        const workflows = rawClient.workflow.list({
           query: `postId="${postId}" AND ExecutionStatus="Running"`,
         });
 
-      for await (const executionInfo of workflows) {
-        try {
-          const workflow = await this._temporalService.client.getWorkflowHandle(
-            executionInfo.workflowId
-          );
-          if (
-            workflow &&
-            (await workflow.describe()).status.name !== 'TERMINATED'
-          ) {
-            await workflow.terminate();
+        for await (const executionInfo of workflows) {
+          try {
+            const workflow =
+              await this._temporalService.client.getWorkflowHandle(
+                executionInfo.workflowId
+              );
+            if (
+              workflow &&
+              (await workflow.describe()).status.name !== 'TERMINATED'
+            ) {
+              await workflow.terminate();
+            }
+          } catch (err) {
+            this.logger.warn(
+              `Failed to terminate existing workflow ${executionInfo.workflowId} for post ${postId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
           }
-        } catch (err) {}
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Failed to list running workflows for post ${postId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
       }
-    } catch (err) {}
+    }
 
     if (state === 'DRAFT') {
       return;
     }
 
+    if (!rawClient) {
+      const message = `Temporal client is unavailable; could not start workflow for post ${postId}`;
+      this.logger.error(message);
+      throw new ServiceUnavailableException(message);
+    }
+
     try {
-      await this._temporalService.client
-        .getRawClient()
-        ?.workflow.start('postWorkflowV105', {
-          workflowId: `post_${postId}`,
-          taskQueue: 'main',
-          workflowIdConflictPolicy: 'TERMINATE_EXISTING',
-          args: [
-            {
-              taskQueue: taskQueue,
-              postId: postId,
-              organizationId: orgId,
-            },
-          ],
-          typedSearchAttributes: new TypedSearchAttributes([
-            {
-              key: postIdSearchParam,
-              value: postId,
-            },
-            {
-              key: organizationId,
-              value: orgId,
-            },
-          ]),
-        });
-    } catch (err) {}
+      await rawClient.workflow.start('postWorkflowV105', {
+        workflowId: `post_${postId}`,
+        taskQueue: 'main',
+        workflowIdConflictPolicy: 'TERMINATE_EXISTING',
+        args: [
+          {
+            taskQueue: taskQueue,
+            postId: postId,
+            organizationId: orgId,
+          },
+        ],
+        typedSearchAttributes: new TypedSearchAttributes([
+          {
+            key: postIdSearchParam,
+            value: postId,
+          },
+          {
+            key: organizationId,
+            value: orgId,
+          },
+        ]),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `Failed to start postWorkflowV105 for post ${postId} (org ${orgId}, queue ${taskQueue}): ${detail}`,
+        err instanceof Error ? err.stack : undefined
+      );
+      throw new ServiceUnavailableException(
+        `Failed to schedule post workflow: ${detail}`
+      );
+    }
   }
 
   /**
@@ -1028,12 +1058,12 @@ export class PostsService {
       }
 
       if (body.type !== 'update') {
-        this.startWorkflow(
+        await this.startWorkflow(
           post.settings.__type.split('-')[0].toLowerCase(),
           posts[0].id,
           orgId,
           posts[0].state
-        ).catch((err) => {});
+        );
       }
 
       Sentry.metrics.count('post_created', 1);
@@ -1054,6 +1084,10 @@ export class PostsService {
     return this._postRepository.changeState(id, state, err, body);
   }
 
+  async recordPostError(id: string, err?: any, body?: any) {
+    return this._postRepository.recordPostError(id, err, body);
+  }
+
   async changePostStatus(
     orgId: string,
     id: string,
@@ -1071,14 +1105,12 @@ export class PostsService {
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
     await this._postRepository.changeState(id, state);
 
-    try {
-      await this.startWorkflow(
-        getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
-        getPostById.id,
-        orgId,
-        state
-      );
-    } catch (err) {}
+    await this.startWorkflow(
+      getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
+      getPostById.id,
+      orgId,
+      state
+    );
 
     return { id, state };
   }
@@ -1102,16 +1134,12 @@ export class PostsService {
     );
 
     if (action === 'schedule') {
-      try {
-        await this.startWorkflow(
-          getPostById.integration.providerIdentifier
-            .split('-')[0]
-            .toLowerCase(),
-          getPostById.id,
-          orgId,
-          getPostById.state === 'DRAFT' ? 'DRAFT' : 'QUEUE'
-        );
-      } catch (err) {}
+      await this.startWorkflow(
+        getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
+        getPostById.id,
+        orgId,
+        getPostById.state === 'DRAFT' ? 'DRAFT' : 'QUEUE'
+      );
     }
 
     return newDate;

@@ -303,6 +303,47 @@ export class PostActivity {
   }
 
   @ActivityMethod()
+  async recordPostError(id: string, err?: any, body?: any) {
+    await this._postService.recordPostError(id, err, body);
+  }
+
+  @ActivityMethod()
+  async resolveTikTokPostId(
+    integration: Integration,
+    postId: string,
+    publishId: string,
+    isPhoto = false
+  ): Promise<{ id: string; url: string } | null> {
+    const provider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    ) as {
+      resolvePublishedPost?: (
+        profile: string | null | undefined,
+        publishId: string,
+        accessToken: string,
+        isPhoto?: boolean
+      ) => Promise<{ id: string; url: string } | null>;
+    };
+
+    if (typeof provider?.resolvePublishedPost !== 'function') {
+      return null;
+    }
+
+    const resolved = await provider.resolvePublishedPost(
+      integration.profile,
+      publishId,
+      integration.token,
+      isPhoto
+    );
+
+    if (resolved) {
+      await this._postService.updatePost(postId, resolved.id, resolved.url);
+    }
+
+    return resolved;
+  }
+
+  @ActivityMethod()
   async internalPlugs(integration: Integration, settings: any) {
     return this._postService.checkInternalPlug(
       integration,

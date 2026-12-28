@@ -469,6 +469,51 @@ export class PostsRepository {
     return update;
   }
 
+  async recordPostError(id: string, err?: any, body?: any) {
+    if (!err) {
+      return;
+    }
+
+    try {
+      const post = await this._post.model.post.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          organizationId: true,
+          integration: {
+            select: {
+              providerIdentifier: true,
+            },
+          },
+        },
+      });
+
+      if (!post || !post.integration) {
+        return;
+      }
+
+      await this._errors.model.errors.create({
+        data: {
+          message: typeof err === 'string' ? err : JSON.stringify(err),
+          organizationId: post.organizationId,
+          platform: post.integration.providerIdentifier,
+          postId: post.id,
+          body:
+            body === undefined
+              ? ''
+              : typeof body === 'string'
+              ? body
+              : JSON.stringify(body),
+        },
+      });
+    } catch (recordErr) {
+      console.error(
+        `Failed to record intermediate post error for post ${id}:`,
+        recordErr
+      );
+    }
+  }
+
   getErrorsByPostIds(postIds: string[]) {
     return this._errors.model.errors.findMany({
       where: {
