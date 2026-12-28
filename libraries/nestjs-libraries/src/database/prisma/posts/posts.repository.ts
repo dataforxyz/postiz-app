@@ -419,6 +419,28 @@ export class PostsRepository {
     });
   }
 
+  async updatePublishedReleaseIfMatching(
+    id: string,
+    expectedReleaseId: string,
+    releaseId: string,
+    releaseURL: string
+  ): Promise<boolean> {
+    const result = await this._post.model.post.updateMany({
+      where: {
+        id,
+        releaseId: expectedReleaseId,
+        state: 'PUBLISHED',
+        deletedAt: null,
+      },
+      data: {
+        releaseId,
+        releaseURL,
+      },
+    });
+
+    return result.count > 0;
+  }
+
   updateReleaseId(id: string, orgId: string, releaseId: string) {
     return this._post.model.post.update({
       where: {
@@ -467,6 +489,94 @@ export class PostsRepository {
     }
 
     return update;
+  }
+
+  private formatErrorForStorage(err: unknown): string {
+    if (typeof err === 'string') {
+      return err;
+    }
+
+    if (err instanceof Error) {
+      const cause = (err as { cause?: unknown }).cause;
+      const causeRecord =
+        cause && typeof cause === 'object'
+          ? (cause as { type?: unknown; message?: unknown })
+          : undefined;
+      const causeType =
+        typeof causeRecord?.type === 'string' ? causeRecord.type : undefined;
+      const causeMessage =
+        cause instanceof Error
+          ? cause.message
+          : typeof causeRecord?.message === 'string'
+          ? causeRecord.message
+          : undefined;
+
+      if (causeMessage && causeMessage !== err.message) {
+        return causeType
+          ? `${err.message} (${causeType}: ${causeMessage})`
+          : `${err.message}: ${causeMessage}`;
+      }
+
+      if (err.message) {
+        return err.message;
+      }
+    }
+
+    try {
+      const serialized = JSON.stringify(err);
+      if (serialized && serialized !== '{}') {
+        return serialized;
+      }
+    } catch {
+      // fall through to String(err)
+    }
+
+    return String(err);
+  }
+
+  async recordPostError(id: string, err?: any, body?: any) {
+    if (!err) {
+      return;
+    }
+
+    try {
+      const post = await this._post.model.post.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          organizationId: true,
+          integration: {
+            select: {
+              providerIdentifier: true,
+            },
+          },
+        },
+      });
+
+      if (!post || !post.integration) {
+        return;
+      }
+
+      await this._errors.model.errors.create({
+        data: {
+          message: this.formatErrorForStorage(err),
+          organizationId: post.organizationId,
+          platform: post.integration.providerIdentifier,
+          postId: post.id,
+          body:
+            body === undefined
+              ? ''
+              : typeof body === 'string'
+              ? body
+              : JSON.stringify(body),
+        },
+      });
+    } catch (recordErr) {
+      console.error(
+        `Failed to record intermediate post error for post ${id}:`,
+        recordErr
+      );
+    }
   }
 
   getErrorsByPostIds(postIds: string[]) {

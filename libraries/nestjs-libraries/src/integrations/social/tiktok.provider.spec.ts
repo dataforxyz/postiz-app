@@ -1,4 +1,9 @@
-import { TiktokProvider } from './tiktok.provider';
+import * as timerModule from '@gitroom/helpers/utils/timer';
+import {
+  buildTikTokPostUrl,
+  parseTikTokPublishStatusText,
+  TiktokProvider,
+} from './tiktok.provider';
 
 const ORIGINAL_ENV = process.env;
 
@@ -10,6 +15,13 @@ function authScopes(url: string) {
 function jsonResponse(body: unknown) {
   return {
     json: async () => body,
+    text: async () => JSON.stringify(body),
+  } as Response;
+}
+
+function textResponse(rawText: string) {
+  return {
+    text: async () => rawText,
   } as Response;
 }
 
@@ -341,4 +353,176 @@ describe('TiktokProvider OAuth scopes', () => {
       expect(finalChunkSize).toBeLessThanOrEqual(64 * 1024 * 1024);
     }
   );
+});
+
+describe('TiktokProvider video ID parsing and follow-up resolution', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('parses 64-bit numeric TikTok video IDs as exact strings without IEEE-754 rounding', () => {
+    // 7482910384756192519 exceeds Number.MAX_SAFE_INTEGER and JSON.parse rounds it to 7482910384756193000
+    const raw =
+      '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7482910384756192519]},"error":{"code":"ok"}}';
+
+    const parsed = parseTikTokPublishStatusText(raw);
+
+    expect(parsed.status).toBe('PUBLISH_COMPLETE');
+    expect(parsed.postIds).toEqual(['7482910384756192519']);
+    expect(
+      buildTikTokPostUrl('@creatorhandle', parsed.postIds[0], false)
+    ).toBe('https://www.tiktok.com/@creatorhandle/video/7482910384756192519');
+  });
+
+  it('handles quoted string IDs, multiple IDs, and empty/missing ID arrays safely', () => {
+    expect(
+      parseTikTokPublishStatusText(
+        '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":["7482910384756192519", 7482910384756192521]}}'
+      ).postIds
+    ).toEqual(['7482910384756192519', '7482910384756192521']);
+
+    expect(
+      parseTikTokPublishStatusText(
+        '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[]}}'
+      ).postIds
+    ).toEqual([]);
+
+    expect(
+      parseTikTokPublishStatusText('{"data":{"status":"PUBLISH_COMPLETE"}}')
+        .postIds
+    ).toEqual([]);
+  });
+
+  it('retries bounded grace polls when PUBLISH_COMPLETE arrives before the video ID is populated', async () => {
+    const provider = new TiktokProvider();
+    jest.spyOn(timerModule, 'timer').mockResolvedValue(undefined);
+    const fetchSpy = jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        textResponse('{"data":{"status":"PUBLISH_COMPLETE"}}')
+      )
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[]}}'
+        )
+      )
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7482910384756192519]}}'
+        )
+      );
+
+    const result = await (provider as any).uploadedVideoSuccess(
+      'creatorhandle',
+      'v_pub_file~v2-1.abc',
+      'access-token',
+      false
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(result).toEqual({
+      id: '7482910384756192519',
+      url: 'https://www.tiktok.com/@creatorhandle/video/7482910384756192519',
+    });
+  });
+
+  it('falls back cleanly to profile URL and publishId after grace polls are exhausted', async () => {
+    const provider = new TiktokProvider();
+    jest.spyOn(timerModule, 'timer').mockResolvedValue(undefined);
+    const fetchSpy = jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValue(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[]}}'
+        )
+      );
+
+    const result = await (provider as any).uploadedVideoSuccess(
+      'creatorhandle',
+      'v_pub_file~v2-1.abc',
+      'access-token',
+      false
+    );
+
+    // 1 initial PUBLISH_COMPLETE poll + 3 bounded grace polls = 4 total calls
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    expect(result).toEqual({
+      id: 'v_pub_file~v2-1.abc',
+      url: 'https://www.tiktok.com/@creatorhandle',
+    });
+  });
+
+  it('resolvePublishedPost returns exact video ID and photo/video URL when available', async () => {
+    const provider = new TiktokProvider();
+    jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        textResponse('{"data":{"status":"PUBLISH_COMPLETE"}}')
+      )
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7482910384756192519]}}'
+        )
+      );
+
+    await expect(
+      provider.resolvePublishedPost(
+        'creatorhandle',
+        'v_pub_file~v2-1.abc',
+        'access-token',
+        false
+      )
+    ).resolves.toBeNull();
+
+    await expect(
+      provider.resolvePublishedPost(
+        'creatorhandle',
+        'v_pub_file~v2-1.abc',
+        'access-token',
+        true
+      )
+    ).resolves.toEqual({
+      id: '7482910384756192519',
+      url: 'https://www.tiktok.com/@creatorhandle/photo/7482910384756192519',
+    });
+  });
+
+  it('resolves v_pub_file publish IDs in postAnalytics without rounding 64-bit video IDs', async () => {
+    process.env.TIKTOK_OAUTH_SCOPES =
+      'user.info.basic,video.upload,video.publish,video.list';
+    const provider = new TiktokProvider();
+    const fetchSpy = jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7482910384756192519]}}'
+        )
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: {
+            videos: [
+              {
+                id: '7482910384756192519',
+                view_count: 100,
+              },
+            ],
+          },
+        })
+      );
+
+    const metrics = await provider.postAnalytics(
+      'integration-id',
+      'access-token',
+      'v_pub_file~v2-1.abc',
+      0
+    );
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[1][1]?.body).toBe(
+      JSON.stringify({ filters: { video_ids: ['7482910384756192519'] } })
+    );
+    expect(metrics).toHaveLength(1);
+    expect(metrics[0].label).toBe('Views');
+  });
 });

@@ -303,6 +303,92 @@ export class PostActivity {
   }
 
   @ActivityMethod()
+  async recordPostError(id: string, err?: any, body?: any) {
+    await this._postService.recordPostError(id, err, body);
+  }
+
+  @ActivityMethod()
+  async resolveTikTokPostId(
+    integration: Integration,
+    postId: string,
+    publishId: string,
+    isPhoto = false
+  ): Promise<
+    | { status: 'resolved'; id: string; url: string }
+    | { status: 'pending' }
+    | { status: 'stale' }
+  > {
+    const currentPost = await this._postService.getPostById(
+      postId,
+      integration.organizationId
+    );
+    if (
+      !currentPost ||
+      currentPost.deletedAt ||
+      currentPost.state !== 'PUBLISHED' ||
+      currentPost.releaseId !== publishId
+    ) {
+      return { status: 'stale' };
+    }
+
+    const currentIntegration = await this._integrationService.getIntegrationById(
+      integration.organizationId,
+      integration.id
+    );
+    if (
+      !currentIntegration ||
+      currentIntegration.deletedAt ||
+      currentIntegration.disabled ||
+      currentIntegration.refreshNeeded
+    ) {
+      return { status: 'stale' };
+    }
+
+    const provider = this._integrationManager.getSocialIntegration(
+      currentIntegration.providerIdentifier
+    ) as {
+      resolvePublishedPost?: (
+        profile: string | null | undefined,
+        publishId: string,
+        accessToken: string,
+        isPhoto?: boolean
+      ) => Promise<{ id: string; url: string } | null>;
+    };
+
+    if (typeof provider?.resolvePublishedPost !== 'function') {
+      return { status: 'stale' };
+    }
+
+    const resolved = await provider.resolvePublishedPost(
+      currentIntegration.profile,
+      publishId,
+      currentIntegration.token,
+      isPhoto
+    );
+
+    if (!resolved) {
+      return { status: 'pending' };
+    }
+
+    const updated = await this._postService.updatePublishedReleaseIfMatching(
+      postId,
+      publishId,
+      resolved.id,
+      resolved.url
+    );
+
+    if (!updated) {
+      return { status: 'stale' };
+    }
+
+    return {
+      status: 'resolved',
+      id: resolved.id,
+      url: resolved.url,
+    };
+  }
+
+  @ActivityMethod()
   async internalPlugs(integration: Integration, settings: any) {
     return this._postService.checkInternalPlug(
       integration,
