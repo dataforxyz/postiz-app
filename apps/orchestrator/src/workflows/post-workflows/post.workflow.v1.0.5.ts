@@ -2,6 +2,8 @@ import { PostActivity } from '@gitroom/orchestrator/activities/post.activity';
 import {
   ActivityFailure,
   ApplicationFailure,
+  log,
+  patched,
   startChild,
   proxyActivities,
   sleep,
@@ -13,6 +15,7 @@ import { Integration } from '@prisma/client';
 import { capitalize, sortBy } from 'lodash';
 import { PostResponse } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { TypedSearchAttributes } from '@temporalio/common';
 import { postId as postIdSearchParam } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 
@@ -33,6 +36,7 @@ const {
   getPost,
   inAppNotification,
   changeState,
+  recordPostError,
   updatePost,
   sendWebhooks,
   isCommentable,
@@ -49,6 +53,68 @@ const poke = defineSignal('poke');
 
 const iterate = Array.from({ length: 5 });
 
+const TIKTOK_VIDEO_ID_FOLLOWUP_DELAYS = [
+  '1 minute',
+  '3 minutes',
+  '10 minutes',
+  '30 minutes',
+] as const;
+
+function needsTikTokVideoIdFollowup(
+  providerIdentifier: string | undefined,
+  result: PostResponse | undefined
+): boolean {
+  if (providerIdentifier !== 'tiktok' || !result?.postId) {
+    return false;
+  }
+  if (result.postId === 'missing' || /^\d+$/.test(result.postId)) {
+    return false;
+  }
+  return !/\/(?:video|photo)\/\d+\/?$/.test(result.releaseURL || '');
+}
+
+function isTikTokPhotoPost(rawImage: string | null | undefined): boolean {
+  if (!rawImage) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(rawImage);
+    const firstPath = Array.isArray(parsed) ? parsed[0]?.path : undefined;
+    return typeof firstPath === 'string' && !hasExtension(firstPath, 'mp4');
+  } catch {
+    return false;
+  }
+}
+
+function serializeWorkflowError(err: unknown): string {
+  if (typeof err === 'string') {
+    return err;
+  }
+  if (err instanceof ActivityFailure) {
+    const cause = err.cause;
+    if (cause instanceof ApplicationFailure) {
+      const typePrefix = cause.type ? `[${cause.type}] ` : '';
+      const detail = cause.message || err.message || 'Activity failed';
+      return `${typePrefix}${detail}`;
+    }
+    if (cause instanceof Error && cause.message) {
+      return `${err.message}: ${cause.message}`;
+    }
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  try {
+    const serialized = JSON.stringify(err);
+    if (serialized && serialized !== '{}') {
+      return serialized;
+    }
+  } catch {
+    // fall through
+  }
+  return String(err);
+}
+
 export async function postWorkflowV105({
   taskQueue,
   postId,
@@ -64,6 +130,7 @@ export async function postWorkflowV105({
   const {
     postSocial,
     postComment,
+    resolveTikTokPostId,
     getIntegrationById,
     refreshTokenWithCause,
     internalPlugs,
@@ -160,11 +227,14 @@ export async function postWorkflowV105({
   // list of all the saved results
   const postsResults: PostResponse[] = [];
 
+  const deferErrorState = patched('defer-error-state-until-final-attempt');
+
   // iterate over the posts
   for (let i = 0; i < postsList.length; i++) {
     const before = postsResults.length;
     // this is a small trick to repeat an action in case of token refresh
-    for (const _ of iterate) {
+    for (let attempt = 0; attempt < iterate.length; attempt++) {
+      const isFinalAttempt = attempt === iterate.length - 1;
       try {
         // first post the main post
         if (i === 0) {
@@ -233,18 +303,23 @@ export async function postWorkflowV105({
           }
 
           post.integration.token = refresh.accessToken;
+          if (refresh.refreshToken) {
+            post.integration.refreshToken = refresh.refreshToken;
+          }
+          if (deferErrorState && isFinalAttempt) {
+            await changeState(postsList[0].id, 'ERROR', err, postsList);
+            return false;
+          }
           continue;
         }
 
-        // for other errors, change state and inform the user if needed
-        await changeState(postsList[0].id, 'ERROR', err, postsList);
-
-        // specific case for bad body errors
+        // specific case for bad body errors (terminal, no retry)
         if (
           err instanceof ActivityFailure &&
           err.cause instanceof ApplicationFailure &&
           err.cause.type === 'bad_body'
         ) {
+          await changeState(postsList[0].id, 'ERROR', err, postsList);
           await inAppNotification(
             post.organizationId,
             `Error posting${i === 0 ? ' ' : ' comments '}on ${
@@ -258,6 +333,32 @@ export async function postWorkflowV105({
             'fail'
           );
           return false;
+        }
+
+        // Only mark the post ERROR after retries are exhausted; keep logging
+        // and DB error diagnostics on intermediate retry rounds.
+        if (!deferErrorState || isFinalAttempt) {
+          await changeState(postsList[0].id, 'ERROR', err, postsList);
+        } else {
+          const errorSummary = serializeWorkflowError(err);
+          log.warn('Post attempt failed; retrying before marking ERROR', {
+            postId: postsList[0].id,
+            attempt: attempt + 1,
+            maxAttempts: iterate.length,
+            isComment: i > 0,
+            error: errorSummary,
+          });
+          try {
+            await recordPostError(postsList[0].id, errorSummary, postsList);
+          } catch (recordErr) {
+            log.warn('Failed to persist intermediate post error', {
+              postId: postsList[0].id,
+              error:
+                recordErr instanceof Error
+                  ? recordErr.message
+                  : String(recordErr),
+            });
+          }
         }
       }
     }
@@ -274,6 +375,142 @@ export async function postWorkflowV105({
     post.organizationId,
     post.integration.id
   );
+
+  // If TikTok published without returning a numeric video ID yet, perform a
+  // bounded follow-up lookup to backfill releaseId/releaseURL once TikTok
+  // finishes indexing the post.
+  if (
+    needsTikTokVideoIdFollowup(
+      post.integration?.providerIdentifier,
+      postsResults[0]
+    ) &&
+    patched('tiktok-video-id-followup')
+  ) {
+    const isPhoto = isTikTokPhotoPost(postsList[0]?.image);
+    for (const delay of TIKTOK_VIDEO_ID_FOLLOWUP_DELAYS) {
+      await sleep(delay);
+      try {
+        const lookup = await resolveTikTokPostId(
+          post.integration as Integration,
+          postsList[0].id,
+          postsResults[0].postId,
+          isPhoto
+        );
+        if (lookup?.status === 'resolved') {
+          postsResults[0].postId = lookup.id;
+          postsResults[0].releaseURL = lookup.url;
+          break;
+        }
+        if (lookup?.status === 'stale') {
+          break;
+        }
+      } catch (err) {
+        if (
+          err instanceof ActivityFailure &&
+          err.cause instanceof ApplicationFailure &&
+          err.cause.type === 'refresh_token'
+        ) {
+          const latestIntegration = await getIntegrationById(
+            post.organizationId,
+            post.integration.id
+          );
+          if (
+            !latestIntegration ||
+            latestIntegration.deletedAt ||
+            latestIntegration.disabled ||
+            latestIntegration.refreshNeeded
+          ) {
+            log.warn(
+              'TikTok video ID follow-up stopped: integration unavailable',
+              {
+                postId: postsList[0].id,
+                publishId: postsResults[0].postId,
+              }
+            );
+            break;
+          }
+
+          if (
+            latestIntegration.token &&
+            latestIntegration.token !== post.integration.token
+          ) {
+            // Another job already refreshed the token; sync snapshot before retrying.
+            post.integration = latestIntegration;
+          } else {
+            const refresh = await refreshTokenWithCause(
+              latestIntegration,
+              err?.cause?.message || ''
+            );
+            if (!refresh || !refresh.accessToken) {
+              log.warn(
+                'TikTok video ID follow-up stopped: token refresh failed',
+                {
+                  postId: postsList[0].id,
+                  publishId: postsResults[0].postId,
+                }
+              );
+              break;
+            }
+            post.integration = {
+              ...latestIntegration,
+              token: refresh.accessToken,
+              ...(refresh.refreshToken
+                ? { refreshToken: refresh.refreshToken }
+                : {}),
+            };
+          }
+
+          try {
+            const retryLookup = await resolveTikTokPostId(
+              post.integration as Integration,
+              postsList[0].id,
+              postsResults[0].postId,
+              isPhoto
+            );
+            if (retryLookup?.status === 'resolved') {
+              postsResults[0].postId = retryLookup.id;
+              postsResults[0].releaseURL = retryLookup.url;
+              break;
+            }
+            if (retryLookup?.status === 'stale') {
+              break;
+            }
+          } catch (retryErr) {
+            log.warn(
+              'TikTok video ID follow-up lookup failed after token refresh',
+              {
+                postId: postsList[0].id,
+                publishId: postsResults[0].postId,
+                error: serializeWorkflowError(retryErr),
+              }
+            );
+            if (
+              retryErr instanceof ActivityFailure &&
+              retryErr.cause instanceof ApplicationFailure &&
+              retryErr.cause.type === 'bad_body'
+            ) {
+              break;
+            }
+          }
+          continue;
+        }
+
+        log.warn('TikTok video ID follow-up lookup failed', {
+          postId: postsList[0].id,
+          publishId: postsResults[0].postId,
+          error: serializeWorkflowError(err),
+        });
+
+        if (
+          err instanceof ActivityFailure &&
+          err.cause instanceof ApplicationFailure &&
+          err.cause.type === 'bad_body'
+        ) {
+          break;
+        }
+      }
+    }
+  }
 
   // load internal plugs like repost by other users
   const internalPlugsList = await internalPlugs(
