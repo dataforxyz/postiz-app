@@ -313,9 +313,39 @@ export class PostActivity {
     postId: string,
     publishId: string,
     isPhoto = false
-  ): Promise<{ id: string; url: string } | null> {
+  ): Promise<
+    | { status: 'resolved'; id: string; url: string }
+    | { status: 'pending' }
+    | { status: 'stale' }
+  > {
+    const currentPost = await this._postService.getPostById(
+      postId,
+      integration.organizationId
+    );
+    if (
+      !currentPost ||
+      currentPost.deletedAt ||
+      currentPost.state !== 'PUBLISHED' ||
+      currentPost.releaseId !== publishId
+    ) {
+      return { status: 'stale' };
+    }
+
+    const currentIntegration = await this._integrationService.getIntegrationById(
+      integration.organizationId,
+      integration.id
+    );
+    if (
+      !currentIntegration ||
+      currentIntegration.deletedAt ||
+      currentIntegration.disabled ||
+      currentIntegration.refreshNeeded
+    ) {
+      return { status: 'stale' };
+    }
+
     const provider = this._integrationManager.getSocialIntegration(
-      integration.providerIdentifier
+      currentIntegration.providerIdentifier
     ) as {
       resolvePublishedPost?: (
         profile: string | null | undefined,
@@ -326,21 +356,36 @@ export class PostActivity {
     };
 
     if (typeof provider?.resolvePublishedPost !== 'function') {
-      return null;
+      return { status: 'stale' };
     }
 
     const resolved = await provider.resolvePublishedPost(
-      integration.profile,
+      currentIntegration.profile,
       publishId,
-      integration.token,
+      currentIntegration.token,
       isPhoto
     );
 
-    if (resolved) {
-      await this._postService.updatePost(postId, resolved.id, resolved.url);
+    if (!resolved) {
+      return { status: 'pending' };
     }
 
-    return resolved;
+    const updated = await this._postService.updatePublishedReleaseIfMatching(
+      postId,
+      publishId,
+      resolved.id,
+      resolved.url
+    );
+
+    if (!updated) {
+      return { status: 'stale' };
+    }
+
+    return {
+      status: 'resolved',
+      id: resolved.id,
+      url: resolved.url,
+    };
   }
 
   @ActivityMethod()

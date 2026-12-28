@@ -91,6 +91,20 @@ export class PostsService {
     return this._postRepository.updatePost(id, postId, releaseURL);
   }
 
+  updatePublishedReleaseIfMatching(
+    id: string,
+    expectedReleaseId: string,
+    releaseId: string,
+    releaseURL: string
+  ) {
+    return this._postRepository.updatePublishedReleaseIfMatching(
+      id,
+      expectedReleaseId,
+      releaseId,
+      releaseURL
+    );
+  }
+
   async getMissingContent(
     orgId: string,
     postId: string,
@@ -1058,12 +1072,33 @@ export class PostsService {
       }
 
       if (body.type !== 'update') {
-        await this.startWorkflow(
-          post.settings.__type.split('-')[0].toLowerCase(),
-          posts[0].id,
-          orgId,
-          posts[0].state
-        );
+        try {
+          await this.startWorkflow(
+            post.settings.__type.split('-')[0].toLowerCase(),
+            posts[0].id,
+            orgId,
+            posts[0].state
+          );
+        } catch (err) {
+          if (posts[0].state === 'QUEUE') {
+            try {
+              await this._postRepository.changeState(
+                posts[0].id,
+                'ERROR',
+                err instanceof Error ? err.message : String(err)
+              );
+            } catch (cleanupErr) {
+              this.logger.warn(
+                `Failed to mark post ${posts[0].id} as ERROR after workflow start failure: ${
+                  cleanupErr instanceof Error
+                    ? cleanupErr.message
+                    : String(cleanupErr)
+                }`
+              );
+            }
+          }
+          throw err;
+        }
       }
 
       Sentry.metrics.count('post_created', 1);
@@ -1102,15 +1137,31 @@ export class PostsService {
       throw new BadRequestException('Post not found');
     }
 
+    const previousState = getPostById.state;
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
     await this._postRepository.changeState(id, state);
 
-    await this.startWorkflow(
-      getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
-      getPostById.id,
-      orgId,
-      state
-    );
+    try {
+      await this.startWorkflow(
+        getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
+        getPostById.id,
+        orgId,
+        state
+      );
+    } catch (err) {
+      if (previousState && previousState !== state) {
+        try {
+          await this._postRepository.changeState(id, previousState);
+        } catch (revertErr) {
+          this.logger.warn(
+            `Failed to revert post ${id} state from ${state} to ${previousState}: ${
+              revertErr instanceof Error ? revertErr.message : String(revertErr)
+            }`
+          );
+        }
+      }
+      throw err;
+    }
 
     return { id, state };
   }
@@ -1122,6 +1173,7 @@ export class PostsService {
     action: 'schedule' | 'update' = 'schedule'
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
+    const previousState = getPostById.state;
 
     // schedule: Set status to QUEUE and change date (reschedule the post)
     // update: Just change the date without changing the status
@@ -1129,17 +1181,41 @@ export class PostsService {
       orgId,
       id,
       date,
-      getPostById.state === 'DRAFT',
+      previousState === 'DRAFT',
       action
     );
 
     if (action === 'schedule') {
-      await this.startWorkflow(
-        getPostById.integration.providerIdentifier.split('-')[0].toLowerCase(),
-        getPostById.id,
-        orgId,
-        getPostById.state === 'DRAFT' ? 'DRAFT' : 'QUEUE'
-      );
+      const targetState: State = previousState === 'DRAFT' ? 'DRAFT' : 'QUEUE';
+      try {
+        await this.startWorkflow(
+          getPostById.integration.providerIdentifier
+            .split('-')[0]
+            .toLowerCase(),
+          getPostById.id,
+          orgId,
+          targetState
+        );
+      } catch (err) {
+        if (
+          previousState &&
+          previousState !== targetState &&
+          previousState !== 'DRAFT'
+        ) {
+          try {
+            await this._postRepository.changeState(id, previousState);
+          } catch (revertErr) {
+            this.logger.warn(
+              `Failed to revert post ${id} state from ${targetState} to ${previousState}: ${
+                revertErr instanceof Error
+                  ? revertErr.message
+                  : String(revertErr)
+              }`
+            );
+          }
+        }
+        throw err;
+      }
     }
 
     return newDate;

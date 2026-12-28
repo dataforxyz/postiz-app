@@ -74,6 +74,7 @@ function makePost(overrides: Record<string, any> = {}) {
       name: 'Main Channel',
       profile: 'mainhandle',
       token: 'tok-1',
+      refreshToken: 'ref-1',
       refreshNeeded: false,
       disabled: false,
     },
@@ -102,7 +103,12 @@ describe('postWorkflowV105', () => {
     mockActivities.getPostsList.mockResolvedValue([post]);
     mockActivities.postSocial
       .mockRejectedValueOnce(new Error('transient 502 #1'))
-      .mockRejectedValueOnce(new Error('transient 502 #2'))
+      .mockRejectedValueOnce(
+        new MockActivityFailure(
+          'Activity task failed',
+          new MockApplicationFailure('upstream timeout', 'timeout')
+        )
+      )
       .mockResolvedValueOnce([
         {
           id: 'post-1',
@@ -121,12 +127,85 @@ describe('postWorkflowV105', () => {
     expect(mockActivities.postSocial).toHaveBeenCalledTimes(3);
     expect(mockActivities.changeState).not.toHaveBeenCalled();
     expect(mockActivities.recordPostError).toHaveBeenCalledTimes(2);
+    expect(mockActivities.recordPostError).toHaveBeenNthCalledWith(
+      1,
+      'post-1',
+      'transient 502 #1',
+      [post]
+    );
+    expect(mockActivities.recordPostError).toHaveBeenNthCalledWith(
+      2,
+      'post-1',
+      '[timeout] upstream timeout',
+      [post]
+    );
     expect(mockLogWarn).toHaveBeenCalledTimes(2);
     expect(mockActivities.updatePost).toHaveBeenCalledWith(
       'post-1',
       'tg-123',
       'https://t.me/channel/123'
     );
+  });
+
+  it('preserves legacy changeState behavior during replay when defer-error-state patch is absent', async () => {
+    const post = makePost();
+    mockPatched.mockImplementation(
+      (patchId: string) => patchId !== 'defer-error-state-until-final-attempt'
+    );
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    const err = new Error('transient 502');
+    mockActivities.postSocial
+      .mockRejectedValueOnce(err)
+      .mockResolvedValueOnce([
+        {
+          id: 'post-1',
+          postId: 'tg-123',
+          releaseURL: 'https://t.me/channel/123',
+          status: 'success',
+        },
+      ]);
+
+    await postWorkflowV105({
+      taskQueue: 'telegram',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.changeState).toHaveBeenCalledTimes(1);
+    expect(mockActivities.changeState).toHaveBeenCalledWith(
+      'post-1',
+      'ERROR',
+      err,
+      [post]
+    );
+    expect(mockActivities.recordPostError).not.toHaveBeenCalled();
+  });
+
+  it('does not emit extra changeState on final refresh_token during legacy replay', async () => {
+    const post = makePost();
+    mockPatched.mockReturnValue(false);
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    const refreshErr = new MockActivityFailure(
+      'activity failed',
+      new MockApplicationFailure('expired token', 'refresh_token')
+    );
+    mockActivities.postSocial.mockRejectedValue(refreshErr);
+    mockActivities.refreshTokenWithCause.mockResolvedValue({
+      accessToken: 'refreshed-token',
+      refreshToken: 'refreshed-refresh-token',
+    });
+
+    const result = await postWorkflowV105({
+      taskQueue: 'telegram',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(result).toBe(false);
+    expect(mockActivities.changeState).not.toHaveBeenCalled();
+    expect(post.integration.refreshToken).toBe('refreshed-refresh-token');
   });
 
   it('marks ERROR only on the final attempt when all 5 retries fail', async () => {
@@ -182,7 +261,7 @@ describe('postWorkflowV105', () => {
     );
   });
 
-  it('marks ERROR if refresh_token repeats through the final attempt', async () => {
+  it('marks ERROR if refresh_token repeats through the final attempt and rotates refreshToken', async () => {
     const post = makePost();
     mockActivities.getPost.mockResolvedValue(post);
     mockActivities.getPostsList.mockResolvedValue([post]);
@@ -193,6 +272,7 @@ describe('postWorkflowV105', () => {
     mockActivities.postSocial.mockRejectedValue(refreshErr);
     mockActivities.refreshTokenWithCause.mockResolvedValue({
       accessToken: 'refreshed-token',
+      refreshToken: 'new-refresh-token',
     });
 
     const result = await postWorkflowV105({
@@ -203,6 +283,8 @@ describe('postWorkflowV105', () => {
 
     expect(result).toBe(false);
     expect(mockActivities.postSocial).toHaveBeenCalledTimes(5);
+    expect(post.integration.token).toBe('refreshed-token');
+    expect(post.integration.refreshToken).toBe('new-refresh-token');
     expect(mockActivities.changeState).toHaveBeenCalledTimes(1);
     expect(mockActivities.changeState).toHaveBeenCalledWith(
       'post-1',
@@ -236,8 +318,9 @@ describe('postWorkflowV105', () => {
       },
     ]);
     mockActivities.resolveTikTokPostId
-      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ status: 'pending' })
       .mockResolvedValueOnce({
+        status: 'resolved',
         id: '7482910384756192519',
         url: 'https://www.tiktok.com/@creatorhandle/video/7482910384756192519',
       });
@@ -255,6 +338,244 @@ describe('postWorkflowV105', () => {
       'v_pub_file~v2-1.7482910384756192519',
       false
     );
+    expect(mockActivities.changeState).not.toHaveBeenCalled();
+  });
+
+  it('skips TikTok follow-up during replay when tiktok-video-id-followup patch is absent', async () => {
+    mockPatched.mockImplementation(
+      (patchId: string) => patchId !== 'tiktok-video-id-followup'
+    );
+    const post = makePost({
+      integration: {
+        id: 'int-tt',
+        organizationId: 'org-1',
+        providerIdentifier: 'tiktok',
+        name: 'TikTok Acct',
+        profile: 'creatorhandle',
+        token: 'tok-1',
+        refreshNeeded: false,
+        disabled: false,
+      },
+    });
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    mockActivities.postSocial.mockResolvedValue([
+      {
+        id: 'post-1',
+        postId: 'v_pub_file~v2-1.pending',
+        releaseURL: 'https://www.tiktok.com/@creatorhandle',
+        status: 'success',
+      },
+    ]);
+
+    await postWorkflowV105({
+      taskQueue: 'tiktok',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.resolveTikTokPostId).not.toHaveBeenCalled();
+  });
+
+  it('passes isPhoto=true for TikTok photo posts and stops immediately when lookup reports stale', async () => {
+    const post = makePost({
+      image: JSON.stringify([{ path: 'https://cdn.example/slide1.jpg' }]),
+      integration: {
+        id: 'int-tt',
+        organizationId: 'org-1',
+        providerIdentifier: 'tiktok',
+        name: 'TikTok Acct',
+        profile: 'creatorhandle',
+        token: 'tok-1',
+        refreshNeeded: false,
+        disabled: false,
+      },
+    });
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    mockActivities.postSocial.mockResolvedValue([
+      {
+        id: 'post-1',
+        postId: 'p_pub_url~v2-1.photo',
+        releaseURL: 'https://www.tiktok.com/@creatorhandle',
+        status: 'success',
+      },
+    ]);
+    mockActivities.resolveTikTokPostId.mockResolvedValueOnce({
+      status: 'stale',
+    });
+
+    await postWorkflowV105({
+      taskQueue: 'tiktok',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.resolveTikTokPostId).toHaveBeenCalledTimes(1);
+    expect(mockActivities.resolveTikTokPostId).toHaveBeenCalledWith(
+      post.integration,
+      'post-1',
+      'p_pub_url~v2-1.photo',
+      true
+    );
+    expect(mockActivities.changeState).not.toHaveBeenCalled();
+  });
+
+  it('uses fresh DB token on TikTok follow-up refresh_token without disconnecting when already rotated', async () => {
+    const post = makePost({
+      integration: {
+        id: 'int-tt',
+        organizationId: 'org-1',
+        providerIdentifier: 'tiktok',
+        name: 'TikTok Acct',
+        profile: 'creatorhandle',
+        token: 'tok-old',
+        refreshToken: 'ref-old',
+        refreshNeeded: false,
+        disabled: false,
+      },
+    });
+    const rotatedIntegration = {
+      ...post.integration,
+      token: 'tok-rotated',
+      refreshToken: 'ref-rotated',
+    };
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    mockActivities.postSocial.mockResolvedValue([
+      {
+        id: 'post-1',
+        postId: 'v_pub_file~v2-1.123',
+        releaseURL: 'https://www.tiktok.com/@creatorhandle',
+        status: 'success',
+      },
+    ]);
+    mockActivities.resolveTikTokPostId
+      .mockRejectedValueOnce(
+        new MockActivityFailure(
+          'activity failed',
+          new MockApplicationFailure('expired', 'refresh_token')
+        )
+      )
+      .mockResolvedValueOnce({
+        status: 'resolved',
+        id: '7482910384756192519',
+        url: 'https://www.tiktok.com/@creatorhandle/video/7482910384756192519',
+      });
+    mockActivities.getIntegrationById.mockResolvedValueOnce(rotatedIntegration);
+
+    await postWorkflowV105({
+      taskQueue: 'tiktok',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.getIntegrationById).toHaveBeenCalledWith(
+      'org-1',
+      'int-tt'
+    );
+    expect(mockActivities.refreshTokenWithCause).not.toHaveBeenCalled();
+    expect(mockActivities.resolveTikTokPostId).toHaveBeenCalledTimes(2);
+    expect(mockActivities.changeState).not.toHaveBeenCalled();
+  });
+
+  it('refreshes using fresh DB integration on TikTok follow-up refresh_token when token not yet rotated', async () => {
+    const post = makePost({
+      integration: {
+        id: 'int-tt',
+        organizationId: 'org-1',
+        providerIdentifier: 'tiktok',
+        name: 'TikTok Acct',
+        profile: 'creatorhandle',
+        token: 'tok-1',
+        refreshToken: 'ref-1',
+        refreshNeeded: false,
+        disabled: false,
+      },
+    });
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    mockActivities.postSocial.mockResolvedValue([
+      {
+        id: 'post-1',
+        postId: 'v_pub_file~v2-1.123',
+        releaseURL: 'https://www.tiktok.com/@creatorhandle',
+        status: 'success',
+      },
+    ]);
+    mockActivities.resolveTikTokPostId
+      .mockRejectedValueOnce(
+        new MockActivityFailure(
+          'activity failed',
+          new MockApplicationFailure('expired', 'refresh_token')
+        )
+      )
+      .mockResolvedValueOnce({
+        status: 'resolved',
+        id: '7482910384756192519',
+        url: 'https://www.tiktok.com/@creatorhandle/video/7482910384756192519',
+      });
+    mockActivities.getIntegrationById.mockResolvedValueOnce({
+      ...post.integration,
+    });
+    mockActivities.refreshTokenWithCause.mockResolvedValueOnce({
+      accessToken: 'tok-2',
+      refreshToken: 'ref-2',
+    });
+
+    await postWorkflowV105({
+      taskQueue: 'tiktok',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.refreshTokenWithCause).toHaveBeenCalledTimes(1);
+    expect(mockActivities.resolveTikTokPostId).toHaveBeenCalledTimes(2);
+    expect(post.integration.token).toBe('tok-2');
+    expect(post.integration.refreshToken).toBe('ref-2');
+    expect(mockActivities.changeState).not.toHaveBeenCalled();
+  });
+
+  it('breaks early on bad_body and retries transient errors during TikTok follow-up without marking ERROR', async () => {
+    const post = makePost({
+      integration: {
+        id: 'int-tt',
+        organizationId: 'org-1',
+        providerIdentifier: 'tiktok',
+        name: 'TikTok Acct',
+        profile: 'creatorhandle',
+        token: 'tok-1',
+        refreshNeeded: false,
+        disabled: false,
+      },
+    });
+    mockActivities.getPost.mockResolvedValue(post);
+    mockActivities.getPostsList.mockResolvedValue([post]);
+    mockActivities.postSocial.mockResolvedValue([
+      {
+        id: 'post-1',
+        postId: 'v_pub_file~v2-1.123',
+        releaseURL: 'https://www.tiktok.com/@creatorhandle',
+        status: 'success',
+      },
+    ]);
+    mockActivities.resolveTikTokPostId
+      .mockRejectedValueOnce(new Error('network blip'))
+      .mockRejectedValueOnce(
+        new MockActivityFailure(
+          'activity failed',
+          new MockApplicationFailure('expired publish_id', 'bad_body')
+        )
+      );
+
+    await postWorkflowV105({
+      taskQueue: 'tiktok',
+      postId: 'post-1',
+      organizationId: 'org-1',
+    });
+
+    expect(mockActivities.resolveTikTokPostId).toHaveBeenCalledTimes(2);
+    expect(mockLogWarn).toHaveBeenCalledTimes(2);
     expect(mockActivities.changeState).not.toHaveBeenCalled();
   });
 
@@ -315,7 +636,9 @@ describe('postWorkflowV105', () => {
         status: 'success',
       },
     ]);
-    mockActivities.resolveTikTokPostId.mockResolvedValue(null);
+    mockActivities.resolveTikTokPostId.mockResolvedValue({
+      status: 'pending',
+    });
 
     await postWorkflowV105({
       taskQueue: 'tiktok',

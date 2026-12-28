@@ -86,6 +86,35 @@ function isTikTokPhotoPost(rawImage: string | null | undefined): boolean {
   }
 }
 
+function serializeWorkflowError(err: unknown): string {
+  if (typeof err === 'string') {
+    return err;
+  }
+  if (err instanceof ActivityFailure) {
+    const cause = err.cause;
+    if (cause instanceof ApplicationFailure) {
+      const typePrefix = cause.type ? `[${cause.type}] ` : '';
+      const detail = cause.message || err.message || 'Activity failed';
+      return `${typePrefix}${detail}`;
+    }
+    if (cause instanceof Error && cause.message) {
+      return `${err.message}: ${cause.message}`;
+    }
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  try {
+    const serialized = JSON.stringify(err);
+    if (serialized && serialized !== '{}') {
+      return serialized;
+    }
+  } catch {
+    // fall through
+  }
+  return String(err);
+}
+
 export async function postWorkflowV105({
   taskQueue,
   postId,
@@ -274,6 +303,9 @@ export async function postWorkflowV105({
           }
 
           post.integration.token = refresh.accessToken;
+          if (refresh.refreshToken) {
+            post.integration.refreshToken = refresh.refreshToken;
+          }
           if (deferErrorState && isFinalAttempt) {
             await changeState(postsList[0].id, 'ERROR', err, postsList);
             return false;
@@ -308,15 +340,16 @@ export async function postWorkflowV105({
         if (!deferErrorState || isFinalAttempt) {
           await changeState(postsList[0].id, 'ERROR', err, postsList);
         } else {
+          const errorSummary = serializeWorkflowError(err);
           log.warn('Post attempt failed; retrying before marking ERROR', {
             postId: postsList[0].id,
             attempt: attempt + 1,
             maxAttempts: iterate.length,
             isComment: i > 0,
-            error: err instanceof Error ? err.message : String(err),
+            error: errorSummary,
           });
           try {
-            await recordPostError(postsList[0].id, err, postsList);
+            await recordPostError(postsList[0].id, errorSummary, postsList);
           } catch (recordErr) {
             log.warn('Failed to persist intermediate post error', {
               postId: postsList[0].id,
@@ -357,15 +390,18 @@ export async function postWorkflowV105({
     for (const delay of TIKTOK_VIDEO_ID_FOLLOWUP_DELAYS) {
       await sleep(delay);
       try {
-        const resolved = await resolveTikTokPostId(
+        const lookup = await resolveTikTokPostId(
           post.integration as Integration,
           postsList[0].id,
           postsResults[0].postId,
           isPhoto
         );
-        if (resolved) {
-          postsResults[0].postId = resolved.id;
-          postsResults[0].releaseURL = resolved.url;
+        if (lookup?.status === 'resolved') {
+          postsResults[0].postId = lookup.id;
+          postsResults[0].releaseURL = lookup.url;
+          break;
+        }
+        if (lookup?.status === 'stale') {
           break;
         }
       } catch (err) {
@@ -374,13 +410,18 @@ export async function postWorkflowV105({
           err.cause instanceof ApplicationFailure &&
           err.cause.type === 'refresh_token'
         ) {
-          const refresh = await refreshTokenWithCause(
-            post.integration,
-            err?.cause?.message || ''
+          const latestIntegration = await getIntegrationById(
+            post.organizationId,
+            post.integration.id
           );
-          if (!refresh || !refresh.accessToken) {
+          if (
+            !latestIntegration ||
+            latestIntegration.deletedAt ||
+            latestIntegration.disabled ||
+            latestIntegration.refreshNeeded
+          ) {
             log.warn(
-              'TikTok video ID follow-up stopped: token refresh failed',
+              'TikTok video ID follow-up stopped: integration unavailable',
               {
                 postId: postsList[0].id,
                 publishId: postsResults[0].postId,
@@ -388,17 +429,50 @@ export async function postWorkflowV105({
             );
             break;
           }
-          post.integration.token = refresh.accessToken;
+
+          if (
+            latestIntegration.token &&
+            latestIntegration.token !== post.integration.token
+          ) {
+            // Another job already refreshed the token; sync snapshot before retrying.
+            post.integration = latestIntegration;
+          } else {
+            const refresh = await refreshTokenWithCause(
+              latestIntegration,
+              err?.cause?.message || ''
+            );
+            if (!refresh || !refresh.accessToken) {
+              log.warn(
+                'TikTok video ID follow-up stopped: token refresh failed',
+                {
+                  postId: postsList[0].id,
+                  publishId: postsResults[0].postId,
+                }
+              );
+              break;
+            }
+            post.integration = {
+              ...latestIntegration,
+              token: refresh.accessToken,
+              ...(refresh.refreshToken
+                ? { refreshToken: refresh.refreshToken }
+                : {}),
+            };
+          }
+
           try {
-            const resolvedAfterRefresh = await resolveTikTokPostId(
+            const retryLookup = await resolveTikTokPostId(
               post.integration as Integration,
               postsList[0].id,
               postsResults[0].postId,
               isPhoto
             );
-            if (resolvedAfterRefresh) {
-              postsResults[0].postId = resolvedAfterRefresh.id;
-              postsResults[0].releaseURL = resolvedAfterRefresh.url;
+            if (retryLookup?.status === 'resolved') {
+              postsResults[0].postId = retryLookup.id;
+              postsResults[0].releaseURL = retryLookup.url;
+              break;
+            }
+            if (retryLookup?.status === 'stale') {
               break;
             }
           } catch (retryErr) {
@@ -407,10 +481,7 @@ export async function postWorkflowV105({
               {
                 postId: postsList[0].id,
                 publishId: postsResults[0].postId,
-                error:
-                  retryErr instanceof Error
-                    ? retryErr.message
-                    : String(retryErr),
+                error: serializeWorkflowError(retryErr),
               }
             );
             if (
@@ -427,7 +498,7 @@ export async function postWorkflowV105({
         log.warn('TikTok video ID follow-up lookup failed', {
           postId: postsList[0].id,
           publishId: postsResults[0].postId,
-          error: err instanceof Error ? err.message : String(err),
+          error: serializeWorkflowError(err),
         });
 
         if (
