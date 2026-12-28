@@ -18,7 +18,10 @@ module.exports = {
   testMatch: [
     // Run all startup scenarios with pnpm --filter postiz-orchestrator test:startup
     '<rootDir>/apps/orchestrator/test/bootstrap.smoke.spec.ts',
+    '<rootDir>/apps/orchestrator/src/activities/post.activity.spec.ts',
     '<rootDir>/apps/orchestrator/src/health.controller.spec.ts',
+    '<rootDir>/apps/orchestrator/src/workflows/missing.post.workflow.spec.ts',
+    '<rootDir>/apps/orchestrator/src/workflows/post-workflows/post.workflow.v1.0.5.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/api-tokens/api-token.service.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/posts.service.spec.ts',
     '<rootDir>/apps/backend/src/services/auth/permissions/scope.guard.spec.ts',
@@ -36,5 +39,6 @@ module.exports = {
       '<rootDir>/libraries/nestjs-libraries/src/$1',
     '^@gitroom/backend/(.*)$': '<rootDir>/apps/backend/src/$1',
     '^@gitroom/helpers/(.*)$': '<rootDir>/libraries/helpers/src/$1',
+    '^@gitroom/orchestrator/(.*)$': '<rootDir>/apps/orchestrator/src/$1',
   },
 };

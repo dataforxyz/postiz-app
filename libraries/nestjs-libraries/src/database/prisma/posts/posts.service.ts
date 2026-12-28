@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
+  ServiceUnavailableException,
   ValidationPipe,
 } from '@nestjs/common';
 import { PostsRepository } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.repository';
@@ -68,6 +70,7 @@ const isIntegrationAllowed = (
 
 @Injectable()
 export class PostsService {
+  private readonly logger = new Logger(PostsService.name);
   private storage = UploadFactory.createStorage();
   constructor(
     private _postRepository: PostsRepository,
@@ -86,6 +89,20 @@ export class PostsService {
 
   updatePost(id: string, postId: string, releaseURL: string) {
     return this._postRepository.updatePost(id, postId, releaseURL);
+  }
+
+  updatePublishedReleaseIfMatching(
+    id: string,
+    expectedReleaseId: string,
+    releaseId: string,
+    releaseURL: string
+  ) {
+    return this._postRepository.updatePublishedReleaseIfMatching(
+      id,
+      expectedReleaseId,
+      releaseId,
+      releaseURL
+    );
   }
 
   async getMissingContent(
@@ -799,58 +816,85 @@ export class PostsService {
     orgId: string,
     state: State
   ) {
-    try {
-      const workflows = this._temporalService.client
-        .getRawClient()
-        ?.workflow.list({
+    const rawClient = this._temporalService.client?.getRawClient();
+    if (rawClient) {
+      try {
+        const workflows = rawClient.workflow.list({
           query: `postId="${postId}" AND ExecutionStatus="Running"`,
         });
 
-      for await (const executionInfo of workflows) {
-        try {
-          const workflow = await this._temporalService.client.getWorkflowHandle(
-            executionInfo.workflowId
-          );
-          if (
-            workflow &&
-            (await workflow.describe()).status.name !== 'TERMINATED'
-          ) {
-            await workflow.terminate();
+        for await (const executionInfo of workflows) {
+          try {
+            const workflow =
+              await this._temporalService.client.getWorkflowHandle(
+                executionInfo.workflowId
+              );
+            if (
+              workflow &&
+              (await workflow.describe()).status.name !== 'TERMINATED'
+            ) {
+              await workflow.terminate();
+            }
+          } catch (err) {
+            this.logger.warn(
+              `Failed to terminate existing workflow ${executionInfo.workflowId} for post ${postId}: ${
+                err instanceof Error ? err.message : String(err)
+              }`
+            );
           }
-        } catch (err) {}
+        }
+      } catch (err) {
+        this.logger.warn(
+          `Failed to list running workflows for post ${postId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
       }
-    } catch (err) {}
+    }
 
     if (state === 'DRAFT') {
       return;
     }
 
+    if (!rawClient) {
+      const message = `Temporal client is unavailable; could not start workflow for post ${postId}`;
+      this.logger.error(message);
+      throw new ServiceUnavailableException(message);
+    }
+
     try {
-      await this._temporalService.client
-        .getRawClient()
-        ?.workflow.start('postWorkflowV105', {
-          workflowId: `post_${postId}`,
-          taskQueue: 'main',
-          workflowIdConflictPolicy: 'TERMINATE_EXISTING',
-          args: [
-            {
-              taskQueue: taskQueue,
-              postId: postId,
-              organizationId: orgId,
-            },
-          ],
-          typedSearchAttributes: new TypedSearchAttributes([
-            {
-              key: postIdSearchParam,
-              value: postId,
-            },
-            {
-              key: organizationId,
-              value: orgId,
-            },
-          ]),
-        });
-    } catch (err) {}
+      await rawClient.workflow.start('postWorkflowV105', {
+        workflowId: `post_${postId}`,
+        taskQueue: 'main',
+        workflowIdConflictPolicy: 'TERMINATE_EXISTING',
+        args: [
+          {
+            taskQueue: taskQueue,
+            postId: postId,
+            organizationId: orgId,
+          },
+        ],
+        typedSearchAttributes: new TypedSearchAttributes([
+          {
+            key: postIdSearchParam,
+            value: postId,
+          },
+          {
+            key: organizationId,
+            value: orgId,
+          },
+        ]),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `Failed to start postWorkflowV105 for post ${postId} (org ${orgId}, queue ${taskQueue}): ${detail}`,
+        err instanceof Error ? err.stack : undefined
+      );
+      throw new ServiceUnavailableException(
+        `Failed to schedule post workflow: ${detail}`
+      );
+    }
   }
 
   /**
@@ -1028,12 +1072,33 @@ export class PostsService {
       }
 
       if (body.type !== 'update') {
-        this.startWorkflow(
-          post.settings.__type.split('-')[0].toLowerCase(),
-          posts[0].id,
-          orgId,
-          posts[0].state
-        ).catch((err) => {});
+        try {
+          await this.startWorkflow(
+            post.settings.__type.split('-')[0].toLowerCase(),
+            posts[0].id,
+            orgId,
+            posts[0].state
+          );
+        } catch (err) {
+          if (posts[0].state === 'QUEUE') {
+            try {
+              await this._postRepository.changeState(
+                posts[0].id,
+                'ERROR',
+                err instanceof Error ? err.message : String(err)
+              );
+            } catch (cleanupErr) {
+              this.logger.warn(
+                `Failed to mark post ${posts[0].id} as ERROR after workflow start failure: ${
+                  cleanupErr instanceof Error
+                    ? cleanupErr.message
+                    : String(cleanupErr)
+                }`
+              );
+            }
+          }
+          throw err;
+        }
       }
 
       Sentry.metrics.count('post_created', 1);
@@ -1054,6 +1119,10 @@ export class PostsService {
     return this._postRepository.changeState(id, state, err, body);
   }
 
+  async recordPostError(id: string, err?: any, body?: any) {
+    return this._postRepository.recordPostError(id, err, body);
+  }
+
   async changePostStatus(
     orgId: string,
     id: string,
@@ -1068,6 +1137,7 @@ export class PostsService {
       throw new BadRequestException('Post not found');
     }
 
+    const previousState = getPostById.state;
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
     await this._postRepository.changeState(id, state);
 
@@ -1078,7 +1148,20 @@ export class PostsService {
         orgId,
         state
       );
-    } catch (err) {}
+    } catch (err) {
+      if (previousState && previousState !== state) {
+        try {
+          await this._postRepository.changeState(id, previousState);
+        } catch (revertErr) {
+          this.logger.warn(
+            `Failed to revert post ${id} state from ${state} to ${previousState}: ${
+              revertErr instanceof Error ? revertErr.message : String(revertErr)
+            }`
+          );
+        }
+      }
+      throw err;
+    }
 
     return { id, state };
   }
@@ -1090,6 +1173,7 @@ export class PostsService {
     action: 'schedule' | 'update' = 'schedule'
   ) {
     const getPostById = await this._postRepository.getPostById(id, orgId);
+    const previousState = getPostById.state;
 
     // schedule: Set status to QUEUE and change date (reschedule the post)
     // update: Just change the date without changing the status
@@ -1097,11 +1181,12 @@ export class PostsService {
       orgId,
       id,
       date,
-      getPostById.state === 'DRAFT',
+      previousState === 'DRAFT',
       action
     );
 
     if (action === 'schedule') {
+      const targetState: State = previousState === 'DRAFT' ? 'DRAFT' : 'QUEUE';
       try {
         await this.startWorkflow(
           getPostById.integration.providerIdentifier
@@ -1109,9 +1194,28 @@ export class PostsService {
             .toLowerCase(),
           getPostById.id,
           orgId,
-          getPostById.state === 'DRAFT' ? 'DRAFT' : 'QUEUE'
+          targetState
         );
-      } catch (err) {}
+      } catch (err) {
+        if (
+          previousState &&
+          previousState !== targetState &&
+          previousState !== 'DRAFT'
+        ) {
+          try {
+            await this._postRepository.changeState(id, previousState);
+          } catch (revertErr) {
+            this.logger.warn(
+              `Failed to revert post ${id} state from ${targetState} to ${previousState}: ${
+                revertErr instanceof Error
+                  ? revertErr.message
+                  : String(revertErr)
+              }`
+            );
+          }
+        }
+        throw err;
+      }
     }
 
     return newDate;

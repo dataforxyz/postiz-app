@@ -27,6 +27,77 @@ const DEFAULT_TIKTOK_OAUTH_SCOPES = [
   'video.publish',
 ];
 
+const TIKTOK_POST_ID_ARRAY_PATTERN =
+  /("(?:publicaly|publicly)_available_post_id"\s*:\s*\[)([^\]]*)(\])/g;
+const TIKTOK_MAX_UPLOAD_STATUS_POLLS = 27;
+const TIKTOK_PUBLISH_COMPLETE_ID_POLLS = 3;
+const TIKTOK_STATUS_POLL_INTERVAL_MS = 20_000;
+
+export interface TikTokPublishStatusResult {
+  status?: string;
+  postIds: string[];
+  raw: Record<string, any>;
+}
+
+export function normalizeTikTokProfileHandle(
+  profile: string | null | undefined
+): string {
+  return (profile ?? '').trim().replace(/^@+/, '');
+}
+
+export function buildTikTokProfileUrl(
+  profile: string | null | undefined
+): string {
+  const handle = normalizeTikTokProfileHandle(profile);
+  return handle
+    ? `https://www.tiktok.com/@${handle}`
+    : 'https://www.tiktok.com/';
+}
+
+export function buildTikTokPostUrl(
+  profile: string | null | undefined,
+  postId: string,
+  isPhoto = false
+): string {
+  const handle = normalizeTikTokProfileHandle(profile);
+  const segment = isPhoto ? 'photo' : 'video';
+  if (!handle) {
+    return `https://www.tiktok.com/${segment}/${postId}`;
+  }
+  return `https://www.tiktok.com/@${handle}/${segment}/${postId}`;
+}
+
+export function parseTikTokPublishStatusText(
+  rawBody: string
+): TikTokPublishStatusResult {
+  // Quote bare integer IDs before JSON.parse so 64-bit TikTok video IDs
+  // (> Number.MAX_SAFE_INTEGER) are preserved as exact digit strings.
+  const safeJson = rawBody.replace(
+    TIKTOK_POST_ID_ARRAY_PATTERN,
+    (_match, prefix: string, items: string, suffix: string) =>
+      `${prefix}${items.replace(/(^|[\s,])(\d+)(?=[\s,]|$)/g, '$1"$2"')}${suffix}`
+  );
+  const parsed = JSON.parse(safeJson) as Record<string, any>;
+  const rawIds =
+    parsed?.data?.publicaly_available_post_id ??
+    parsed?.data?.publicly_available_post_id;
+  const postIds = Array.isArray(rawIds)
+    ? rawIds
+        .map((value: unknown) =>
+          typeof value === 'string' || typeof value === 'number'
+            ? String(value).trim()
+            : ''
+        )
+        .filter((value: string) => /^\d+$/.test(value))
+    : [];
+
+  return {
+    status: parsed?.data?.status,
+    postIds,
+    raw: parsed,
+  };
+}
+
 function configuredTikTokScopes() {
   const configured = process.env.TIKTOK_OAUTH_SCOPES;
   if (!configured?.trim()) {
@@ -451,33 +522,64 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
-  private async uploadedVideoSuccess(
-    id: string,
+  private async fetchTikTokPublishStatus(
     publishId: string,
     accessToken: string
-  ): Promise<{ url: string; id: string }> {
-    for (const i of Array(27).keys()) {
-      // ~9 minutes at 20s interval
-      const post = await (
-        await this.fetch(
-          'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json; charset=UTF-8',
-              Authorization: `Bearer ${accessToken}`,
-            },
-            body: JSON.stringify({
-              publish_id: publishId,
-            }),
-          },
-          '',
-          0,
-          true
-        )
-      ).json();
+  ): Promise<TikTokPublishStatusResult> {
+    const response = await this.fetch(
+      'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          publish_id: publishId,
+        }),
+      },
+      '',
+      0,
+      true
+    );
+    const rawBody = await response.text();
+    return parseTikTokPublishStatusText(rawBody);
+  }
 
-      const { status, publicaly_available_post_id } = post.data;
+  async resolvePublishedPost(
+    profile: string | null | undefined,
+    publishId: string,
+    accessToken: string,
+    isPhoto = false
+  ): Promise<{ id: string; url: string } | null> {
+    const { status, postIds } = await this.fetchTikTokPublishStatus(
+      publishId,
+      accessToken
+    );
+
+    if (status === 'PUBLISH_COMPLETE' && postIds.length > 0) {
+      const videoId = postIds[0];
+      return {
+        id: videoId,
+        url: buildTikTokPostUrl(profile, videoId, isPhoto),
+      };
+    }
+
+    return null;
+  }
+
+  private async uploadedVideoSuccess(
+    profile: string | null | undefined,
+    publishId: string,
+    accessToken: string,
+    isPhoto = false
+  ): Promise<{ url: string; id: string }> {
+    let publishCompletePollsWithoutId = 0;
+
+    for (let i = 0; i < TIKTOK_MAX_UPLOAD_STATUS_POLLS; i++) {
+      // ~9 minutes at 20s interval
+      const { status, postIds, raw: post } =
+        await this.fetchTikTokPublishStatus(publishId, accessToken);
 
       if (status === 'SEND_TO_USER_INBOX') {
         return {
@@ -487,14 +589,26 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       }
 
       if (status === 'PUBLISH_COMPLETE') {
+        if (postIds.length > 0) {
+          const videoId = postIds[0];
+          return {
+            url: buildTikTokPostUrl(profile, videoId, isPhoto),
+            id: videoId,
+          };
+        }
+
+        publishCompletePollsWithoutId += 1;
+        if (
+          publishCompletePollsWithoutId <= TIKTOK_PUBLISH_COMPLETE_ID_POLLS &&
+          i < TIKTOK_MAX_UPLOAD_STATUS_POLLS - 1
+        ) {
+          await timer(TIKTOK_STATUS_POLL_INTERVAL_MS);
+          continue;
+        }
+
         return {
-          url: !publicaly_available_post_id
-            ? `https://www.tiktok.com/@${id}`
-            : `https://www.tiktok.com/@${id}/video/` +
-              publicaly_available_post_id,
-          id: !publicaly_available_post_id
-            ? publishId
-            : publicaly_available_post_id?.[0],
+          url: buildTikTokProfileUrl(profile),
+          id: publishId,
         };
       }
 
@@ -508,7 +622,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
         );
       }
 
-      await timer(20000);
+      await timer(TIKTOK_STATUS_POLL_INTERVAL_MS);
     }
 
     throw new BadBody(
@@ -949,9 +1063,10 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     }
 
     const { url, id: videoId } = await this.uploadedVideoSuccess(
-      integration.profile!,
+      integration.profile,
       publish_id,
-      accessToken
+      accessToken,
+      isPhoto
     );
 
     return [
@@ -1161,31 +1276,15 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
     const today = dayjs().format('YYYY-MM-DD');
 
-    if (postId.indexOf('v_pub_url') > -1) {
-      const post = await (
-        await this.fetch(
-          'https://open.tiktokapis.com/v2/post/publish/status/fetch/',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json; charset=UTF-8',
-              Authorization: `Bearer ${accessToken}`,
-            },
-            body: JSON.stringify({
-              publish_id: postId,
-            }),
-          },
-          '',
-          0,
-          true
-        )
-      ).json();
+    if (/^[vp]_pub_/i.test(postId)) {
+      const status = await this.fetchTikTokPublishStatus(postId, accessToken);
+      const resolvedId = status.postIds[0];
 
-      if (!post?.data?.publicaly_available_post_id?.[0]) {
+      if (!resolvedId) {
         return [];
       }
 
-      postId = post.data.publicaly_available_post_id[0];
+      postId = resolvedId;
     }
 
     try {
