@@ -207,7 +207,7 @@ export class IntegrationRepository {
         inBetweenSteps: false,
         disabled: false,
         deletedAt: null,
-        ...(expectedToken ? { token: expectedToken } : {}),
+        ...(expectedToken !== undefined ? { token: expectedToken } : {}),
       },
       data: {
         refreshNeeded: true,
@@ -363,7 +363,7 @@ export class IntegrationRepository {
         refreshNeeded: false,
         disabled: false,
         deletedAt: null,
-        ...(expectedToken ? { token: expectedToken } : {}),
+        ...(expectedToken !== undefined ? { token: expectedToken } : {}),
       },
       data: {
         inBetweenSteps: true,

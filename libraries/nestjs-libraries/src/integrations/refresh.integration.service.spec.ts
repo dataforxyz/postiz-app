@@ -72,8 +72,22 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       });
 
       await expect(
-        repo.disconnectChannel('org-1', 'int-1', 'tok-1')
+        repo.disconnectChannel('org-1', 'int-1', '')
       ).resolves.toBe(false);
+      expect(updateMany).toHaveBeenLastCalledWith({
+        where: {
+          id: 'int-1',
+          organizationId: 'org-1',
+          refreshNeeded: false,
+          inBetweenSteps: false,
+          disabled: false,
+          deletedAt: null,
+          token: '',
+        },
+        data: {
+          refreshNeeded: true,
+        },
+      });
     });
 
     it('setBetweenRefreshSteps returns true only when transitioning inBetweenSteps false -> true on matching non-disabled/non-deleted row', async () => {
@@ -108,8 +122,21 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       });
 
       await expect(
-        repo.setBetweenRefreshSteps('int-1', 'tok-1')
+        repo.setBetweenRefreshSteps('int-1', '')
       ).resolves.toBe(false);
+      expect(updateMany).toHaveBeenLastCalledWith({
+        where: {
+          id: 'int-1',
+          inBetweenSteps: false,
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          token: '',
+        },
+        data: {
+          inBetweenSteps: true,
+        },
+      });
     });
 
     it('needsToBeRefreshed excludes disabled integrations', async () => {
@@ -491,7 +518,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
             id: 'yt-2',
             providerIdentifier: 'youtube',
             token: 'token-B',
-            tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+            // Even if token B has a past tokenExpiration, stale failure of token A
+            // must retry B directly rather than triggering refresh/disconnect on B.
+            tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
           })
         );
 

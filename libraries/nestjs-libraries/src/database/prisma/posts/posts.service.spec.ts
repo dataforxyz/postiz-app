@@ -378,8 +378,8 @@ describe('PostsService', () => {
     expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
     expect(ytAnalytics).toHaveBeenCalledTimes(2);
 
-    // If a concurrent reconnect already replaced token-A with token-B before the retry reload,
-    // checkPostAnalytics skips refresh() and retries directly with token-B.
+    // If a concurrent reconnect already replaced token-A with token-B before the retry reload
+    // (even if token-B has a past tokenExpiration), checkPostAnalytics skips refresh() and retries with token-B.
     ytAnalytics.mockReset();
     ytAnalytics
       .mockRejectedValueOnce(
@@ -387,10 +387,17 @@ describe('PostsService', () => {
       )
       .mockResolvedValueOnce(insights);
     postRepository.getPostById
-      .mockResolvedValueOnce(ytPost)
       .mockResolvedValueOnce({
         ...ytPost,
-        integration: { ...ytPost.integration, token: 'token-B' },
+        integration: { ...ytPost.integration, token: 'token-A' },
+      })
+      .mockResolvedValueOnce({
+        ...ytPost,
+        integration: {
+          ...ytPost.integration,
+          token: 'token-B',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        },
       });
 
     await expect(
@@ -465,6 +472,54 @@ describe('PostsService', () => {
     ).resolves.toEqual([]);
     expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
     expect(missing).toHaveBeenCalledTimes(2);
+
+    // If a concurrent reconnect replaced token-A with token-B (even with an expired date),
+    // getMissingContent skips refresh() and retries missing() directly with token-B.
+    missing.mockReset();
+    missing
+      .mockRejectedValueOnce(
+        new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+      )
+      .mockResolvedValueOnce([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
+    postRepository.getPostById
+      .mockResolvedValueOnce({
+        id: 'post-2',
+        releaseId: 'missing',
+        integrationId: 'int-2',
+        integration: {
+          id: 'int-2',
+          providerIdentifier: 'youtube',
+          internalId: 'yt-1',
+          token: 'token-A',
+          tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+        },
+      })
+      .mockResolvedValueOnce({
+        id: 'post-2',
+        releaseId: 'missing',
+        integrationId: 'int-2',
+        integration: {
+          id: 'int-2',
+          providerIdentifier: 'youtube',
+          internalId: 'yt-1',
+          token: 'token-B',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+        },
+      });
+
+    await expect(
+      service.getMissingContent('org-1', 'post-2', false, ['int-2'])
+    ).resolves.toEqual([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(missing).toHaveBeenNthCalledWith(2, 'yt-1', 'token-B');
   });
 });
 

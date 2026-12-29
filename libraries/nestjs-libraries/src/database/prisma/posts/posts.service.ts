@@ -143,13 +143,14 @@ export class PostsService {
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
     const tokenAlreadyRotated =
-      Boolean(failedToken) && getIntegration.token !== failedToken;
+      failedToken !== undefined && getIntegration.token !== failedToken;
 
     if (
-      (forceRefresh && !tokenAlreadyRotated) ||
-      (canProactivelyRefresh &&
-        Boolean(getIntegration.tokenExpiration) &&
-        dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
+      !tokenAlreadyRotated &&
+      (forceRefresh ||
+        (canProactivelyRefresh &&
+          Boolean(getIntegration.tokenExpiration) &&
+          dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
@@ -251,13 +252,14 @@ export class PostsService {
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
     const tokenAlreadyRotated =
-      Boolean(failedToken) && getIntegration.token !== failedToken;
+      failedToken !== undefined && getIntegration.token !== failedToken;
 
     if (
-      (forceRefresh && !tokenAlreadyRotated) ||
-      (canProactivelyRefresh &&
-        Boolean(getIntegration.tokenExpiration) &&
-        dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
+      !tokenAlreadyRotated &&
+      (forceRefresh ||
+        (canProactivelyRefresh &&
+          Boolean(getIntegration.tokenExpiration) &&
+          dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
