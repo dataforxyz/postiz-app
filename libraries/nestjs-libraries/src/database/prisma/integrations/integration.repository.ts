@@ -189,20 +189,31 @@ export class IntegrationRepository {
         ...params,
         disabled: false,
         deletedAt: null,
+        refreshNeeded: false,
       },
     });
   }
 
-  disconnectChannel(org: string, id: string) {
-    return this._integration.model.integration.update({
+  async disconnectChannel(
+    org: string,
+    id: string,
+    expectedToken?: string
+  ): Promise<boolean> {
+    const result = await this._integration.model.integration.updateMany({
       where: {
         id,
         organizationId: org,
+        refreshNeeded: false,
+        inBetweenSteps: false,
+        disabled: false,
+        deletedAt: null,
+        ...(expectedToken !== undefined ? { token: expectedToken } : {}),
       },
       data: {
         refreshNeeded: true,
       },
     });
+    return result.count > 0;
   }
 
   async createOrUpdateIntegration(
@@ -334,21 +345,31 @@ export class IntegrationRepository {
           lte: dayjs().add(1, 'day').toDate(),
         },
         inBetweenSteps: false,
+        disabled: false,
         deletedAt: null,
         refreshNeeded: false,
       },
     });
   }
 
-  async setBetweenRefreshSteps(id: string) {
-    return this._integration.model.integration.update({
+  async setBetweenRefreshSteps(
+    id: string,
+    expectedToken?: string
+  ): Promise<boolean> {
+    const result = await this._integration.model.integration.updateMany({
       where: {
         id,
+        inBetweenSteps: false,
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        ...(expectedToken !== undefined ? { token: expectedToken } : {}),
       },
       data: {
         inBetweenSteps: true,
       },
     });
+    return result.count > 0;
   }
   refreshNeeded(org: string, id: string) {
     return this._integration.model.integration.update({

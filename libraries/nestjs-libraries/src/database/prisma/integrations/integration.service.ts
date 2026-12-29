@@ -194,9 +194,20 @@ export class IntegrationService {
     }
   }
 
-  async disconnectChannel(orgId: string, integration: Integration) {
-    await this._integrationRepository.disconnectChannel(orgId, integration.id);
-    await this.informAboutRefreshError(orgId, integration);
+  async disconnectChannel(
+    orgId: string,
+    integration: Integration,
+    err = ''
+  ) {
+    const newlyDisconnected =
+      await this._integrationRepository.disconnectChannel(
+        orgId,
+        integration.id,
+        integration.token
+      );
+    if (newlyDisconnected) {
+      await this.informAboutRefreshError(orgId, integration, err);
+    }
   }
 
   async informAboutRefreshError(
@@ -218,8 +229,11 @@ export class IntegrationService {
     return this._integrationRepository.refreshNeeded(org, id);
   }
 
-  async setBetweenRefreshSteps(id: string) {
-    return this._integrationRepository.setBetweenRefreshSteps(id);
+  async setBetweenRefreshSteps(id: string, expectedToken?: string) {
+    return this._integrationRepository.setBetweenRefreshSteps(
+      id,
+      expectedToken
+    );
   }
 
   async refreshTokens() {
@@ -228,19 +242,15 @@ export class IntegrationService {
       const provider = this._integrationManager.getSocialIntegration(
         integration.providerIdentifier
       );
+      if (!provider || provider.supportsTokenRefresh === false) {
+        continue;
+      }
 
       const data = await this.refreshToken(provider, integration.refreshToken!);
 
       if (!data) {
-        await this.informAboutRefreshError(
-          integration.organizationId,
-          integration
-        );
-        await this._integrationRepository.refreshNeeded(
-          integration.organizationId,
-          integration.id
-        );
-        return;
+        await this.disconnectChannel(integration.organizationId, integration);
+        continue;
       }
 
       const { refreshToken, accessToken, expiresIn } = data;
@@ -337,8 +347,12 @@ export class IntegrationService {
       organizationId: org,
       name: getIntegrationInformation.name,
       inBetweenSteps: false,
+      refreshNeeded: false,
       token: getIntegrationInformation.access_token,
       profile: getIntegrationInformation.username,
+      ...(provider.supportsTokenRefresh === false
+        ? { tokenExpiration: null }
+        : {}),
     });
 
     return { success: true };
@@ -349,7 +363,8 @@ export class IntegrationService {
     integration: string,
     date: string,
     forceRefresh = false,
-    allowedIds?: string[]
+    allowedIds?: string[],
+    failedToken?: string
   ): Promise<AnalyticsData[]> {
     const getIntegration = await this.getIntegrationById(
       org.id,
@@ -361,7 +376,13 @@ export class IntegrationService {
       throw new Error('Invalid integration');
     }
 
-    if (getIntegration.type !== 'social') {
+    if (
+      getIntegration.type !== 'social' ||
+      getIntegration.deletedAt ||
+      getIntegration.disabled ||
+      getIntegration.inBetweenSteps ||
+      getIntegration.refreshNeeded
+    ) {
       return [];
     }
 
@@ -369,9 +390,17 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
+    const canProactivelyRefresh =
+      integrationProvider.supportsTokenRefresh !== false;
+    const tokenAlreadyRotated =
+      failedToken !== undefined && getIntegration.token !== failedToken;
+
     if (
-      dayjs(getIntegration?.tokenExpiration).isBefore(dayjs()) ||
-      forceRefresh
+      !tokenAlreadyRotated &&
+      (forceRefresh ||
+        (canProactivelyRefresh &&
+          Boolean(getIntegration.tokenExpiration) &&
+          dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
       const data = await this._refreshIntegrationService.refresh(
         getIntegration
@@ -418,8 +447,19 @@ export class IntegrationService {
         );
         return loadAnalytics;
       } catch (e) {
-        if (e instanceof RefreshToken) {
-          return this.checkAnalytics(org, integration, date, true);
+        if (e instanceof RefreshToken && !forceRefresh) {
+          if (integrationProvider.supportsTokenRefresh === false) {
+            await this.disconnectChannel(org.id, getIntegration);
+            return [];
+          }
+          return this.checkAnalytics(
+            org,
+            integration,
+            date,
+            true,
+            allowedIds,
+            getIntegration.token
+          );
         }
       }
     }

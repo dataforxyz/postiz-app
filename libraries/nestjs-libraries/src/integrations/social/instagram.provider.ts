@@ -9,6 +9,7 @@ import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { timer } from '@gitroom/helpers/utils/timer';
 import dayjs from 'dayjs';
 import {
+  RefreshToken,
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -23,6 +24,8 @@ import {
   FACEBOOK_GRAPH,
   FACEBOOK_LOGIN,
   META_GRAPH_VERSION,
+  isMetaTokenExpiredOrRevoked,
+  parseMetaGraphError,
 } from './meta-graph';
 
 function accountLookupUrl(id: string, fields: string, accessToken: string) {
@@ -47,6 +50,9 @@ export class InstagramProvider
   identifier = 'instagram';
   name = 'Instagram\n(Facebook Business)';
   isBetweenSteps = true;
+  // Facebook Page Access Tokens acquired via fetchPageInformation do not expire
+  // on the 59-day user-token schedule, and refreshToken() is a no-op stub.
+  supportsTokenRefresh = false;
   toolTip = 'Instagram must be business and connected to a Facebook page';
   scopes = [
     'instagram_basic',
@@ -136,9 +142,12 @@ export class InstagramProvider
       };
     }
 
+    const metaError = parseMetaGraphError(body);
+
     if (
+      isMetaTokenExpiredOrRevoked(metaError) ||
       body.indexOf('REVOKED_ACCESS_TOKEN') > -1 ||
-      body.indexOf('"error_subcode":33') > -1
+      body.indexOf('Error validating access token') > -1
     ) {
       return {
         type: 'refresh-token' as const,
@@ -955,13 +964,13 @@ export class InstagramProvider
     const since = dayjs().subtract(date, 'day').unix();
 
     const { data, ...all } = await (
-      await fetch(
+      await this.fetch(
         `https://${type}/${META_GRAPH_VERSION}/${id}/insights?metric=follower_count,reach&access_token=${accessToken}&period=day&since=${since}&until=${until}`
       )
     ).json();
 
     const { data: data2, ...all2 } = await (
-      await fetch(
+      await this.fetch(
         `https://${type}/${META_GRAPH_VERSION}/${id}/insights?metric_type=total_value&metric=likes,views,comments,shares,saves,replies&access_token=${accessToken}&period=day&since=${since}&until=${until}`
       )
     ).json();
@@ -979,7 +988,7 @@ export class InstagramProvider
     );
 
     analytics.push(
-      ...data2.map((d: any) => ({
+      ...(data2?.map((d: any) => ({
         label: this.setTitle(d.name),
         percentageChange: 5,
         data: [
@@ -988,7 +997,7 @@ export class InstagramProvider
             date: dayjs().format('YYYY-MM-DD'),
           },
         ],
-      }))
+      })) || [])
     );
 
     return analytics;
@@ -1116,6 +1125,9 @@ export class InstagramProvider
 
       return result;
     } catch (err) {
+      if (err instanceof RefreshToken) {
+        throw err;
+      }
       console.error('Error fetching Instagram post analytics:', err);
       return [];
     }

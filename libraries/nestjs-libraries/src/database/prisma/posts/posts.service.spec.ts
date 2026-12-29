@@ -24,6 +24,7 @@ import {
   BadRequestException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { PostsService } from './posts.service';
 
 describe('PostsService', () => {
@@ -36,7 +37,9 @@ describe('PostsService', () => {
   const integrationManager = {
     getSocialIntegration: jest.fn(),
   };
-  const integrationService = {};
+  const integrationService = {
+    disconnectChannel: jest.fn(),
+  };
   const mediaService = {};
   const shortLinkService = {};
   const openaiService = {};
@@ -54,7 +57,9 @@ describe('PostsService', () => {
       getWorkflowHandle,
     },
   };
-  const refreshIntegrationService = {};
+  const refreshIntegrationService = {
+    refresh: jest.fn(),
+  };
 
   let service: PostsService;
 
@@ -232,6 +237,289 @@ describe('PostsService', () => {
       'post-1',
       'ERROR'
     );
+  });
+
+  it('checkPostAnalytics skips refresh and provider calls when integration is missing or unavailable', async () => {
+    const postAnalytics = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({
+      postAnalytics,
+    });
+
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'post-missing-int',
+      releaseId: '18084563420420528',
+      integrationId: 'int-1',
+      integration: null,
+    });
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-missing-int', 30)
+    ).resolves.toEqual([]);
+
+    for (const overrides of [
+      { refreshNeeded: true },
+      { disabled: true },
+      { deletedAt: new Date() },
+      { inBetweenSteps: true },
+    ]) {
+      postRepository.getPostById.mockResolvedValueOnce({
+        id: 'post-1',
+        releaseId: '18084563420420528',
+        integrationId: 'int-1',
+        integration: {
+          id: 'int-1',
+          providerIdentifier: 'instagram',
+          token: 'page-token',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+          ...overrides,
+        },
+      });
+
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+    }
+
+    expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(postAnalytics).not.toHaveBeenCalled();
+  });
+
+  it('checkPostAnalytics skips proactive refresh for non-refreshable page tokens and bounds RefreshToken retry', async () => {
+    const insights = [
+      {
+        label: 'Views',
+        percentageChange: 0,
+        data: [{ total: '172', date: '2026-12-28' }],
+      },
+    ];
+    const postAnalytics = jest.fn().mockResolvedValueOnce(insights);
+    integrationManager.getSocialIntegration.mockReturnValue({
+      supportsTokenRefresh: false,
+      postAnalytics,
+    });
+
+    const postRecord = {
+      id: 'post-1',
+      releaseId: '18084563420420528',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'instagram',
+        internalId: '17841459203796488',
+        token: 'page-token',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    };
+    postRepository.getPostById.mockResolvedValue(postRecord);
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-1', 30)
+    ).resolves.toEqual(insights);
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(postAnalytics).toHaveBeenCalledTimes(1);
+
+    // For non-refreshable Instagram, RefreshToken disconnects directly using the original
+    // failing snapshot without reloading a concurrently reconnected token B.
+    postAnalytics.mockRejectedValueOnce(
+      new RefreshToken('instagram', '{}', { message: 'REVOKED' } as any)
+    );
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-1', 30, false, ['int-1'])
+    ).resolves.toEqual([]);
+    expect(integrationService.disconnectChannel).toHaveBeenCalledWith(
+      'org-1',
+      postRecord.integration
+    );
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+
+    // For refreshable providers, if refresh() returns a new token and the retried provider
+    // call STILL throws RefreshToken, recursion stops after a single retry.
+    const ytAnalytics = jest
+      .fn()
+      .mockRejectedValue(
+        new RefreshToken('youtube', '{}', { message: 'REVOKED' } as any)
+      );
+    integrationManager.getSocialIntegration.mockReturnValue({
+      postAnalytics: ytAnalytics,
+    });
+    const ytPost = {
+      id: 'post-yt',
+      releaseId: 'vid-1',
+      integrationId: 'int-yt',
+      integration: {
+        id: 'int-yt',
+        providerIdentifier: 'youtube',
+        internalId: 'yt-chan',
+        token: 'token-A',
+        tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    };
+    postRepository.getPostById.mockResolvedValue(ytPost);
+    refreshIntegrationService.refresh.mockResolvedValueOnce({
+      accessToken: 'new-token',
+    });
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
+    ).resolves.toEqual([]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(ytAnalytics).toHaveBeenCalledTimes(2);
+
+    // If a concurrent reconnect already replaced token-A with token-B before the retry reload
+    // (even if token-B has a past tokenExpiration), checkPostAnalytics skips refresh() and retries with token-B.
+    ytAnalytics.mockReset();
+    ytAnalytics
+      .mockRejectedValueOnce(
+        new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+      )
+      .mockResolvedValueOnce(insights);
+    postRepository.getPostById
+      .mockResolvedValueOnce({
+        ...ytPost,
+        integration: { ...ytPost.integration, token: 'token-A' },
+      })
+      .mockResolvedValueOnce({
+        ...ytPost,
+        integration: {
+          ...ytPost.integration,
+          token: 'token-B',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        },
+      });
+
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
+    ).resolves.toEqual(insights);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(ytAnalytics).toHaveBeenNthCalledWith(
+      2,
+      'yt-chan',
+      'token-B',
+      'vid-1',
+      30
+    );
+  });
+
+  it('getMissingContent skips unavailable integrations and bounds RefreshToken retry', async () => {
+    const missing = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({
+      missing,
+    });
+
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'post-1',
+      releaseId: 'missing',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'instagram',
+        token: 'page-token',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+        refreshNeeded: true,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    });
+
+    await expect(service.getMissingContent('org-1', 'post-1')).resolves.toEqual(
+      []
+    );
+    expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(missing).not.toHaveBeenCalled();
+
+    // Active integration whose missing() throws RefreshToken even after refresh() returns a new token:
+    // retries at most once and respects allowedIntegrationIds.
+    missing.mockRejectedValue(
+      new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+    );
+    refreshIntegrationService.refresh.mockResolvedValueOnce({
+      accessToken: 'fresh-token',
+    });
+    postRepository.getPostById.mockResolvedValue({
+      id: 'post-2',
+      releaseId: 'missing',
+      integrationId: 'int-2',
+      integration: {
+        id: 'int-2',
+        providerIdentifier: 'youtube',
+        internalId: 'yt-1',
+        token: 'old-token',
+        tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+        refreshNeeded: false,
+        disabled: false,
+        deletedAt: null,
+        inBetweenSteps: false,
+      },
+    });
+
+    await expect(
+      service.getMissingContent('org-1', 'post-2', false, ['int-2'])
+    ).resolves.toEqual([]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(missing).toHaveBeenCalledTimes(2);
+
+    // If a concurrent reconnect replaced token-A with token-B (even with an expired date),
+    // getMissingContent skips refresh() and retries missing() directly with token-B.
+    missing.mockReset();
+    missing
+      .mockRejectedValueOnce(
+        new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+      )
+      .mockResolvedValueOnce([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
+    postRepository.getPostById
+      .mockResolvedValueOnce({
+        id: 'post-2',
+        releaseId: 'missing',
+        integrationId: 'int-2',
+        integration: {
+          id: 'int-2',
+          providerIdentifier: 'youtube',
+          internalId: 'yt-1',
+          token: 'token-A',
+          tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+        },
+      })
+      .mockResolvedValueOnce({
+        id: 'post-2',
+        releaseId: 'missing',
+        integrationId: 'int-2',
+        integration: {
+          id: 'int-2',
+          providerIdentifier: 'youtube',
+          internalId: 'yt-1',
+          token: 'token-B',
+          tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+        },
+      });
+
+    await expect(
+      service.getMissingContent('org-1', 'post-2', false, ['int-2'])
+    ).resolves.toEqual([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
+    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(missing).toHaveBeenNthCalledWith(2, 'yt-1', 'token-B');
   });
 });
 

@@ -17,6 +17,15 @@ export class RefreshIntegrationService {
     private _temporalService: TemporalService
   ) {}
   async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
+    if (
+      integration.refreshNeeded ||
+      integration.disabled ||
+      integration.deletedAt ||
+      integration.inBetweenSteps
+    ) {
+      return false as const;
+    }
+
     const socialProvider = this._integrationManager.getSocialIntegration(
       integration.providerIdentifier
     );
@@ -45,12 +54,17 @@ export class RefreshIntegrationService {
   }
 
   public async setBetweenSteps(integration: Integration, cause = '') {
-    await this._integrationService.setBetweenRefreshSteps(integration.id);
-    await this._integrationService.informAboutRefreshError(
-      integration.organizationId,
-      integration,
-      cause
+    const newlySet = await this._integrationService.setBetweenRefreshSteps(
+      integration.id,
+      integration.token
     );
+    if (newlySet) {
+      await this._integrationService.informAboutRefreshError(
+        integration.organizationId,
+        integration,
+        cause
+      );
+    }
   }
 
   public async startRefreshWorkflow(orgId: string, id: string, integration: SocialProvider) {
@@ -78,20 +92,10 @@ export class RefreshIntegrationService {
       .catch((err) => false);
 
     if (!refresh || !refresh.accessToken) {
-      await this._integrationService.refreshNeeded(
-        integration.organizationId,
-        integration.id
-      );
-
-      await this._integrationService.informAboutRefreshError(
+      await this._integrationService.disconnectChannel(
         integration.organizationId,
         integration,
         cause
-      );
-
-      await this._integrationService.disconnectChannel(
-        integration.organizationId,
-        integration
       );
 
       return false;
