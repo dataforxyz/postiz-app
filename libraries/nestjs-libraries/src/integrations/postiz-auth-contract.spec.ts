@@ -78,4 +78,33 @@ describe('postiz-auth-contract', () => {
       isPlatformOAuthMessage('{"failure":{"message":"refresh_token failed"}}')
     ).toBe(true);
   });
+
+  it('does not mark connected instagram/facebook page tokens as expiring_soon from stale step-1 dates', () => {
+    for (const providerIdentifier of ['instagram', 'facebook']) {
+      const health = buildIntegrationAuthHealth({
+        id: `${providerIdentifier}-1`,
+        providerIdentifier,
+        token: 'page-token___user-token',
+        refreshNeeded: false,
+        inBetweenSteps: false,
+        disabled: false,
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+      });
+      expect(health.status).toBe('connected');
+      expect(health.needs_reconnect).toBe(false);
+      expect(health.token_expires_at).toBeNull();
+    }
+
+    const standalone = buildIntegrationAuthHealth({
+      id: 'ig-standalone-1',
+      providerIdentifier: 'instagram-standalone',
+      token: 'ig-token',
+      refreshNeeded: false,
+      inBetweenSteps: false,
+      disabled: false,
+      tokenExpiration: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
+    });
+    expect(standalone.status).toBe('expiring_soon');
+    expect(standalone.token_expires_at).not.toBeNull();
+  });
 });
