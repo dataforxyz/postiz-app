@@ -109,7 +109,8 @@ export class PostsService {
     orgId: string,
     postId: string,
     forceRefresh = false,
-    allowedIntegrationIds?: string[]
+    allowedIntegrationIds?: string[],
+    failedToken?: string
   ): Promise<{ id: string; url: string }[]> {
     const post = await this._postRepository.getPostById(postId, orgId);
     if (!post || post.releaseId !== 'missing') {
@@ -141,9 +142,11 @@ export class PostsService {
 
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
+    const tokenAlreadyRotated =
+      Boolean(failedToken) && getIntegration.token !== failedToken;
 
     if (
-      forceRefresh ||
+      (forceRefresh && !tokenAlreadyRotated) ||
       (canProactivelyRefresh &&
         Boolean(getIntegration.tokenExpiration) &&
         dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
@@ -177,11 +180,19 @@ export class PostsService {
     } catch (e) {
       console.log(e);
       if (e instanceof RefreshToken && !forceRefresh) {
+        if (integrationProvider.supportsTokenRefresh === false) {
+          await this._integrationService.disconnectChannel(
+            orgId,
+            getIntegration
+          );
+          return [];
+        }
         return this.getMissingContent(
           orgId,
           postId,
           true,
-          allowedIntegrationIds
+          allowedIntegrationIds,
+          getIntegration.token
         );
       }
     }
@@ -202,7 +213,8 @@ export class PostsService {
     postId: string,
     date: number,
     forceRefresh = false,
-    allowedIntegrationIds?: string[]
+    allowedIntegrationIds?: string[],
+    failedToken?: string
   ): Promise<AnalyticsData[] | { missing: true }> {
     const post = await this._postRepository.getPostById(postId, orgId);
     if (!post || !post.releaseId) {
@@ -238,9 +250,11 @@ export class PostsService {
 
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
+    const tokenAlreadyRotated =
+      Boolean(failedToken) && getIntegration.token !== failedToken;
 
     if (
-      forceRefresh ||
+      (forceRefresh && !tokenAlreadyRotated) ||
       (canProactivelyRefresh &&
         Boolean(getIntegration.tokenExpiration) &&
         dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
@@ -292,12 +306,20 @@ export class PostsService {
     } catch (e) {
       console.log(e);
       if (e instanceof RefreshToken && !forceRefresh) {
+        if (integrationProvider.supportsTokenRefresh === false) {
+          await this._integrationService.disconnectChannel(
+            orgId,
+            getIntegration
+          );
+          return [];
+        }
         return this.checkPostAnalytics(
           orgId,
           postId,
           date,
           true,
-          allowedIntegrationIds
+          allowedIntegrationIds,
+          getIntegration.token
         );
       }
     }

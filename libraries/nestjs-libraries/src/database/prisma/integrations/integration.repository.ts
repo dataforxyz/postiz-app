@@ -204,6 +204,7 @@ export class IntegrationRepository {
         id,
         organizationId: org,
         refreshNeeded: false,
+        inBetweenSteps: false,
         disabled: false,
         deletedAt: null,
         ...(expectedToken ? { token: expectedToken } : {}),
@@ -359,6 +360,7 @@ export class IntegrationRepository {
       where: {
         id,
         inBetweenSteps: false,
+        refreshNeeded: false,
         disabled: false,
         deletedAt: null,
         ...(expectedToken ? { token: expectedToken } : {}),

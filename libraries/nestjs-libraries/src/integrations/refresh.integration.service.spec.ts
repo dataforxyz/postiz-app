@@ -61,6 +61,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           id: 'int-1',
           organizationId: 'org-1',
           refreshNeeded: false,
+          inBetweenSteps: false,
           disabled: false,
           deletedAt: null,
           token: 'tok-1',
@@ -96,6 +97,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         where: {
           id: 'int-1',
           inBetweenSteps: false,
+          refreshNeeded: false,
           disabled: false,
           deletedAt: null,
           token: 'tok-1',
@@ -433,6 +435,73 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       );
     });
 
+    it('checkAnalytics does not disconnect a newly reconnected token B when stale token A fails', async () => {
+      // Non-refreshable Instagram: stale token A fails -> disconnects with original snapshot token A
+      // without reloading token B, so DB token guard rejects disconnecting B.
+      const igAnalytics = jest
+        .fn()
+        .mockRejectedValueOnce(
+          new RefreshToken('instagram', '{}', { message: 'expired' } as any)
+        );
+      integrationManager.getSocialIntegration.mockReturnValue({
+        supportsTokenRefresh: false,
+        analytics: igAnalytics,
+      });
+      integrationRepository.getIntegrationById.mockResolvedValueOnce(
+        makeIntegration({ id: 'ig-1', token: 'token-A' })
+      );
+      integrationRepository.disconnectChannel.mockResolvedValueOnce(false);
+
+      await expect(
+        integrationService.checkAnalytics({ id: 'org-1' } as any, 'ig-1', '7')
+      ).resolves.toEqual([]);
+      expect(integrationRepository.disconnectChannel).toHaveBeenCalledWith(
+        'org-1',
+        'ig-1',
+        'token-A'
+      );
+      expect(notificationService.inAppNotification).not.toHaveBeenCalled();
+
+      // Refreshable YouTube: token A fails, reload sees newly reconnected token B ->
+      // skips refresh() and retries analytics directly with token B.
+      const ytAnalytics = jest
+        .fn()
+        .mockRejectedValueOnce(
+          new RefreshToken('youtube', '{}', { message: 'expired' } as any)
+        )
+        .mockResolvedValueOnce([
+          { label: 'Views', percentageChange: 0, data: [] },
+        ]);
+      const ytRefresh = jest.fn();
+      integrationManager.getSocialIntegration.mockReturnValue({
+        refreshToken: ytRefresh,
+        analytics: ytAnalytics,
+      });
+      integrationRepository.getIntegrationById
+        .mockResolvedValueOnce(
+          makeIntegration({
+            id: 'yt-2',
+            providerIdentifier: 'youtube',
+            token: 'token-A',
+            tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+          })
+        )
+        .mockResolvedValueOnce(
+          makeIntegration({
+            id: 'yt-2',
+            providerIdentifier: 'youtube',
+            token: 'token-B',
+            tokenExpiration: new Date('2030-01-01T00:00:00.000Z'),
+          })
+        );
+
+      await expect(
+        integrationService.checkAnalytics({ id: 'org-1' } as any, 'yt-2', '7')
+      ).resolves.toEqual([{ label: 'Views', percentageChange: 0, data: [] }]);
+      expect(ytRefresh).not.toHaveBeenCalled();
+      expect(ytAnalytics).toHaveBeenNthCalledWith(2, '17841459203796488', 'token-B', 7);
+    });
+
     it('saveProviderPage clears refreshNeeded and tokenExpiration for non-refreshable page providers', async () => {
       const fetchPageInformation = jest.fn().mockResolvedValue({
         id: '17841459203796488',
@@ -500,7 +569,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).resolves.toEqual([]);
     });
 
-    it('does NOT treat Facebook object ID containing 490 as RefreshToken', async () => {
+    it('does NOT treat Facebook object ID containing 490 or 1404078 as RefreshToken, but DOES match structured error_subcode 1404078', async () => {
       const fb = new FacebookProvider();
       expect(fb.supportsTokenRefresh).toBe(false);
 
@@ -508,7 +577,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         mockHttpJsonResponse(400, {
           error: {
             message:
-              "Unsupported get request. Object with ID '123490567' does not exist",
+              "Unsupported get request. Object with ID '1234901404078999' does not exist",
             type: 'GraphMethodException',
             code: 100,
             error_subcode: 33,
@@ -517,8 +586,23 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ) as any;
 
       await expect(
-        fb.postAnalytics('fb-id', 'page-token', '123490567', 30)
+        fb.postAnalytics('fb-id', 'page-token', '1234901404078999', 30)
       ).resolves.toEqual([]);
+
+      global.fetch = jest.fn().mockResolvedValue(
+        mockHttpJsonResponse(400, {
+          error: {
+            message: 'Page publishing authorization required',
+            type: 'OAuthException',
+            code: 200,
+            error_subcode: 1404078,
+          },
+        })
+      ) as any;
+
+      await expect(
+        fb.postAnalytics('fb-id', 'page-token', '12345', 30)
+      ).rejects.toBeInstanceOf(RefreshToken);
     });
 
     it('propagates RefreshToken on genuine Meta OAuth code 190 (subcode 463) in postAnalytics and analytics', async () => {

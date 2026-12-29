@@ -140,7 +140,7 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     }
 
     // Permission errors
-    if (body.indexOf('1404078') > -1) {
+    if (metaError?.error_subcode === 1404078) {
       return {
         type: 'refresh-token' as const,
         value: 'Page publishing authorization required, please re-authenticate',

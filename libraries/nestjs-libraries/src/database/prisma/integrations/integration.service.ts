@@ -363,7 +363,8 @@ export class IntegrationService {
     integration: string,
     date: string,
     forceRefresh = false,
-    allowedIds?: string[]
+    allowedIds?: string[],
+    failedToken?: string
   ): Promise<AnalyticsData[]> {
     const getIntegration = await this.getIntegrationById(
       org.id,
@@ -391,9 +392,11 @@ export class IntegrationService {
 
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
+    const tokenAlreadyRotated =
+      Boolean(failedToken) && getIntegration.token !== failedToken;
 
     if (
-      forceRefresh ||
+      (forceRefresh && !tokenAlreadyRotated) ||
       (canProactivelyRefresh &&
         Boolean(getIntegration.tokenExpiration) &&
         dayjs(getIntegration.tokenExpiration).isBefore(dayjs()))
@@ -444,7 +447,18 @@ export class IntegrationService {
         return loadAnalytics;
       } catch (e) {
         if (e instanceof RefreshToken && !forceRefresh) {
-          return this.checkAnalytics(org, integration, date, true, allowedIds);
+          if (integrationProvider.supportsTokenRefresh === false) {
+            await this.disconnectChannel(org.id, getIntegration);
+            return [];
+          }
+          return this.checkAnalytics(
+            org,
+            integration,
+            date,
+            true,
+            allowedIds,
+            getIntegration.token
+          );
         }
       }
     }
