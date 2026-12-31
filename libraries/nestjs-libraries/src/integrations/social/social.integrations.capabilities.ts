@@ -1,11 +1,11 @@
 /**
  * Per-provider posting capabilities. Returned verbatim by
- * GET /public/v1/admin/capabilities so first-party callers (juston-app)
+ * GET /admin/capabilities so first-party callers (juston-app)
  * can render compose-time validation hints without hard-coding limits.
  *
- * Values reflect what *Postiz* enforces today, not the upstream platform's
- * theoretical ceiling. e.g. X's 200/4000 ceiling is Postiz-enforced; the
- * real X limit is 280/25000 but Postiz refuses to send longer text.
+ * Values reflect what Postiz enforces for the default post type. For example,
+ * X posts support 280 characters or 4000 for verified accounts. The provider
+ * notes describe the separate limit for articles.
  *
  * Use null for "no limit / not applicable", [] for "unrestricted".
  * `notes` is one short sentence for quirks the matrix can't express.

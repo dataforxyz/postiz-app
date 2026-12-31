@@ -4,13 +4,15 @@ import { Injectable } from '@nestjs/common';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
 import { CreateOrgUserDto } from '@gitroom/nestjs-libraries/dtos/auth/create.org.user.dto';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 
 @Injectable()
 export class OrganizationRepository {
   constructor(
     private _organization: PrismaRepository<'organization'>,
     private _userOrg: PrismaRepository<'userOrganization'>,
-    private _user: PrismaRepository<'user'>
+    private _user: PrismaRepository<'user'>,
+    private _oauthAuth: PrismaRepository<'oAuthAuthorization'>
   ) {}
 
   createMaxUser(id: string, name: string, saasName: string, email: string) {
@@ -21,7 +23,7 @@ export class OrganizationRepository {
       },
       data: {
         name: name ? `${name}###${id}` : `Unnamed User###${id}`,
-        apiKey: AuthService.fixedEncryption(makeId(20)),
+        apiKey: AuthService.fixedEncryption(makeSecureId(20)),
         isTrailing: false,
         subscription: {
           create: {
@@ -42,7 +44,7 @@ export class OrganizationRepository {
                   : `${saasName}+` + makeId(10) + '@postiz.com',
                 name: name ? `${name}###${id}` : `Unnamed User###${id}`,
                 providerName: 'LOCAL',
-                password: AuthService.hashPassword(makeId(500)),
+                password: AuthService.hashPassword(makeSecureId(500)),
                 timezone: 0,
               },
             },
@@ -56,6 +58,7 @@ export class OrganizationRepository {
     return this._organization.model.organization.findFirst({
       where: {
         apiKey: api,
+        deletedAt: null,
       },
       include: {
         subscription: {
@@ -71,6 +74,38 @@ export class OrganizationRepository {
 
   getCount() {
     return this._organization.model.organization.count();
+  }
+
+  // The org's owner (an invite only ever grants USER or ADMIN), so inviting a
+  // super admin into an org can't turn its API key into the super-admin API
+  getSuperAdminUser(orgId: string) {
+    return this._userOrg.model.userOrganization.findFirst({
+      where: {
+        organizationId: orgId,
+        disabled: false,
+        role: Role.SUPERADMIN,
+        user: {
+          isSuperAdmin: true,
+          deletedAt: null,
+        },
+      },
+    });
+  }
+
+  getPrivilegedNonSuperAdminUser(orgId: string) {
+    return this._userOrg.model.userOrganization.findFirst({
+      where: {
+        organizationId: orgId,
+        disabled: false,
+        role: {
+          in: [Role.SUPERADMIN, Role.ADMIN],
+        },
+        user: {
+          isSuperAdmin: false,
+          deletedAt: null,
+        },
+      },
+    });
   }
 
   getUserOrg(id: string) {
@@ -113,16 +148,50 @@ export class OrganizationRepository {
             },
           },
           {
+            organization: {
+              OR: [
+                {
+                  paymentId: {
+                    equals: name,
+                  },
+                },
+                {
+                  subscription: {
+                    identifier: {
+                      equals: name,
+                    },
+                  },
+                },
+                {
+                  Integration: {
+                    some: {
+                      id: name,
+                    },
+                  },
+                },
+                {
+                  post: {
+                    some: {
+                      id: name,
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          {
             user: {
               OR: [
                 {
                   name: {
                     contains: name,
+                    mode: 'insensitive',
                   },
                 },
                 {
                   email: {
                     contains: name,
+                    mode: 'insensitive',
                   },
                 },
                 {
@@ -137,9 +206,23 @@ export class OrganizationRepository {
       },
       select: {
         id: true,
+        role: true,
+        disabled: true,
         organization: {
           select: {
             id: true,
+            name: true,
+            paymentId: true,
+            deletedAt: true,
+            subscription: {
+              select: {
+                subscriptionTier: true,
+                identifier: true,
+                isLifetime: true,
+                period: true,
+                cancelAt: true,
+              },
+            },
           },
         },
         user: {
@@ -147,6 +230,9 @@ export class OrganizationRepository {
             id: true,
             name: true,
             email: true,
+            activated: true,
+            providerName: true,
+            deletedAt: true,
           },
         },
       },
@@ -159,7 +245,10 @@ export class OrganizationRepository {
         id: orgId,
       },
       data: {
-        apiKey: AuthService.fixedEncryption(makeId(20)),
+        apiKey: AuthService.fixedEncryption(makeSecureId(20)),
+      },
+      select: {
+        id: true,
       },
     });
   }
@@ -167,6 +256,7 @@ export class OrganizationRepository {
   async getOrgsByUserId(userId: string) {
     return this._organization.model.organization.findMany({
       where: {
+        deletedAt: null,
         users: {
           some: {
             userId,
@@ -212,6 +302,124 @@ export class OrganizationRepository {
     });
   }
 
+  getOrgByIdWithSubscription(id: string) {
+    return this._organization.model.organization.findUnique({
+      where: {
+        id,
+      },
+      include: {
+        subscription: {
+          select: {
+            subscriptionTier: true,
+            totalChannels: true,
+            isLifetime: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+  }
+
+  async getAccountOverview(orgId: string) {
+    const [organization, members] = await Promise.all([
+      this._organization.model.organization.findUnique({
+        where: {
+          id: orgId,
+        },
+        select: {
+          id: true,
+          name: true,
+          createdAt: true,
+          deletedAt: true,
+          allowTrial: true,
+          isTrailing: true,
+          subscription: {
+            select: {
+              subscriptionTier: true,
+              period: true,
+              identifier: true,
+              totalChannels: true,
+              isLifetime: true,
+              cancelAt: true,
+              createdAt: true,
+              updatedAt: true,
+              deletedAt: true,
+            },
+          },
+        },
+      }),
+      this._userOrg.model.userOrganization.findMany({
+        where: {
+          organizationId: orgId,
+        },
+        orderBy: {
+          createdAt: 'asc',
+        },
+        select: {
+          role: true,
+          disabled: true,
+          createdAt: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              activated: true,
+              providerName: true,
+              lastOnline: true,
+              createdAt: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    if (!organization) {
+      return null;
+    }
+
+    const owner = members.find((member) => member.role === Role.SUPERADMIN);
+    const lastOnlineMax = members.reduce<Date | null>(
+      (latest, member) =>
+        !latest || member.user.lastOnline > latest
+          ? member.user.lastOnline
+          : latest,
+      null
+    );
+
+    return {
+      organization: {
+        id: organization.id,
+        name: organization.name,
+        createdAt: organization.createdAt,
+        deletedAt: organization.deletedAt,
+        allowTrial: organization.allowTrial,
+        isTrailing: organization.isTrailing,
+      },
+      subscription: organization.subscription || null,
+      owner: owner
+        ? {
+            ...owner.user,
+            role: owner.role,
+            memberSince: owner.createdAt,
+          }
+        : null,
+      users: {
+        total: members.length,
+        activated: members.filter((member) => member.user.activated).length,
+        disabled: members.filter((member) => member.disabled).length,
+        lastOnlineMax,
+      },
+    };
+  }
+
+  getUsersByEmail(email: string) {
+    return this._user.model.user.findMany({
+      where: {
+        email,
+      },
+    });
+  }
+
   async addUserToOrg(
     userId: string,
     id: string,
@@ -225,6 +433,18 @@ export class OrganizationRepository {
     });
 
     if (checkIfInviteExists) {
+      return false;
+    }
+
+    const checkIfMemberExists =
+      await this._userOrg.model.userOrganization.findFirst({
+        where: {
+          userId,
+          organizationId: orgId,
+        },
+      });
+
+    if (checkIfMemberExists) {
       return false;
     }
 
@@ -245,6 +465,8 @@ export class OrganizationRepository {
     ) {
       return false;
     }
+
+    await this.revokeOAuthAuthorizations(orgId, userId);
 
     const create = await this._userOrg.model.userOrganization.create({
       data: {
@@ -275,7 +497,7 @@ export class OrganizationRepository {
     return this._organization.model.organization.create({
       data: {
         name: body.company,
-        apiKey: AuthService.fixedEncryption(makeId(20)),
+        apiKey: AuthService.fixedEncryption(makeSecureId(20)),
         allowTrial: true,
         isTrailing: true,
         users: {
@@ -336,6 +558,100 @@ export class OrganizationRepository {
     } catch (err) {}
   }
 
+  async getLastPublishDate(organizationId: string) {
+    // Still publishing, or about to: a post scheduled exactly a day after the
+    // previous one must not end the streak
+    const now = Date.now();
+    const grace = 5 * 60 * 1000;
+    const lookahead = now + grace;
+    const roots = { deletedAt: null, parentPostId: null };
+    const [confirmed, scheduled, recurring] = await Promise.all([
+      // A delayed post can finish after one scheduled later. Order confirmed
+      // publications independently so neither schedule hides the latest one.
+      this._organization.model.organization.findUnique({
+        where: { id: organizationId },
+        select: {
+          post: {
+            where: { ...roots, state: 'PUBLISHED', publishedAt: { not: null } },
+            orderBy: { publishedAt: 'desc' },
+            take: 1,
+            select: { publishedAt: true },
+          },
+        },
+      }),
+      this._organization.model.organization.findUnique({
+        where: {
+          id: organizationId,
+        },
+        select: {
+          post: {
+            where: {
+              ...roots,
+              intervalInDays: null,
+              OR: [
+                { state: 'PUBLISHED', publishedAt: null },
+                { state: 'QUEUE', publishDate: { lte: new Date(lookahead) } },
+              ],
+            },
+            orderBy: {
+              publishDate: 'desc',
+            },
+            take: 1,
+            select: {
+              publishDate: true,
+            },
+          },
+        },
+      }),
+      // Recurring posts keep their first publishDate. Older rows have no
+      // confirmation timestamp, so the interval grid is their only history.
+      this._organization.model.organization.findUnique({
+        where: {
+          id: organizationId,
+        },
+        select: {
+          post: {
+            where: {
+              ...roots,
+              intervalInDays: { gt: 0 },
+              state: { in: ['PUBLISHED', 'QUEUE'] },
+              publishDate: { lte: new Date(lookahead) },
+            },
+            select: {
+              publishDate: true,
+              publishedAt: true,
+              intervalInDays: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const dates = [
+      ...(confirmed?.post || []).map((p) => p.publishedAt.getTime()),
+      ...(scheduled?.post || []).map((p) => p.publishDate.getTime()),
+      ...(recurring?.post || []).map((p) => {
+        const first = p.publishDate.getTime();
+        const interval = p.intervalInDays * 24 * 60 * 60 * 1000;
+        const occurrence =
+          first + Math.floor((lookahead - first) / interval) * interval;
+        if (!p.publishedAt) {
+          return occurrence;
+        }
+        // Only anticipate the next repeat near the boundary. Once it is
+        // missed, projecting the next day again would keep the streak forever.
+        const actual = p.publishedAt.getTime();
+        return occurrence >= now - grace &&
+          occurrence <= actual + interval + grace
+          ? Math.max(actual, occurrence)
+          : actual;
+      }),
+    ];
+
+    // Never in the future, the streak workflow sleeps until a day after it
+    return dates.length ? Math.min(Math.max(...dates), Date.now()) : null;
+  }
+
   async getTeam(orgId: string) {
     return this._organization.model.organization.findUnique({
       where: {
@@ -374,6 +690,7 @@ export class OrganizationRepository {
                 id: true,
                 sendSuccessEmails: true,
                 sendFailureEmails: true,
+                sendInfoEmails: true,
               },
             },
           },
@@ -382,7 +699,50 @@ export class OrganizationRepository {
     });
   }
 
+  deleteOrganization(orgId: string) {
+    return this._organization.model.organization.update({
+      where: {
+        id: orgId,
+      },
+      data: {
+        deletedAt: new Date(),
+      },
+    });
+  }
+
+  updateTeamMemberRole(orgId: string, userId: string, role: 'USER' | 'ADMIN') {
+    return this._userOrg.model.userOrganization.update({
+      where: {
+        userId_organizationId: {
+          userId,
+          organizationId: orgId,
+        },
+      },
+      data: {
+        role,
+      },
+      select: {
+        id: true,
+      },
+    });
+  }
+
+  private revokeOAuthAuthorizations(orgId: string, userId: string) {
+    return this._oauthAuth.model.oAuthAuthorization.updateMany({
+      where: {
+        organizationId: orgId,
+        userId,
+        revokedAt: null,
+      },
+      data: {
+        revokedAt: new Date(),
+      },
+    });
+  }
+
   async deleteTeamMember(orgId: string, userId: string) {
+    await this.revokeOAuthAuthorizations(orgId, userId);
+
     return this._userOrg.model.userOrganization.delete({
       where: {
         userId_organizationId: {
@@ -418,6 +778,31 @@ export class OrganizationRepository {
     });
   }
 
+  getAutoLinkPreview(orgId: string) {
+    return this._organization.model.organization.findUnique({
+      where: {
+        id: orgId,
+      },
+      select: {
+        autoLinkPreview: true,
+      },
+    });
+  }
+
+  updateAutoLinkPreview(orgId: string, autoLinkPreview: boolean) {
+    return this._organization.model.organization.update({
+      where: {
+        id: orgId,
+      },
+      data: {
+        autoLinkPreview,
+      },
+      select: {
+        autoLinkPreview: true,
+      },
+    });
+  }
+
   updateShortlinkPreference(orgId: string, shortlink: ShortLinkPreference) {
     return this._organization.model.organization.update({
       where: {
@@ -431,7 +816,7 @@ export class OrganizationRepository {
 
   // ── Instance-admin API helpers ────────────────────────────────────────
   //
-  // These methods back the /public/v1/admin/* surface. Unlike
+  // These methods back the /admin/* surface. Unlike
   // createMaxUser (SaaS reseller path), they do NOT:
   //  - Mangle the email (no `email+saas@domain`)
   //  - Auto-provision an ULTIMATE subscription
@@ -444,7 +829,7 @@ export class OrganizationRepository {
     ownerEmail: string,
     ownerPassword?: string
   ) {
-    const rawPassword = ownerPassword || makeId(24);
+    const rawPassword = ownerPassword || makeSecureId(24);
     return this._organization.model.organization.create({
       select: {
         id: true,
@@ -458,7 +843,7 @@ export class OrganizationRepository {
       },
       data: {
         name,
-        apiKey: AuthService.fixedEncryption(makeId(20)),
+        apiKey: AuthService.fixedEncryption(makeSecureId(20)),
         isTrailing: false,
         users: {
           create: {
@@ -481,11 +866,11 @@ export class OrganizationRepository {
 
   async adminListOrgs() {
     return this._organization.model.organization.findMany({
+      where: { deletedAt: null },
       select: {
         id: true,
         name: true,
         createdAt: true,
-        apiKey: true,
         _count: {
           select: {
             users: true,
@@ -510,7 +895,7 @@ export class OrganizationRepository {
     updates: { name?: string; description?: string }
   ) {
     return this._organization.model.organization.update({
-      where: { id },
+      where: { id, deletedAt: null },
       data: updates,
       select: {
         id: true,
@@ -524,11 +909,13 @@ export class OrganizationRepository {
   async adminFindOrCreateUser(email: string, password?: string) {
     const existing = await this._user.model.user.findFirst({
       where: { providerName: 'LOCAL', email },
+      select: { id: true },
     });
     if (existing) return existing;
 
-    const rawPassword = password || makeId(24);
+    const rawPassword = password || makeSecureId(24);
     return this._user.model.user.create({
+      select: { id: true },
       data: {
         activated: true,
         email,
@@ -551,6 +938,7 @@ export class OrganizationRepository {
     });
     if (existing) return existing;
 
+    await this.revokeOAuthAuthorizations(orgId, userId);
     return this._userOrg.model.userOrganization.create({
       data: {
         userId,
@@ -562,15 +950,7 @@ export class OrganizationRepository {
   }
 
   async adminRemoveUserFromOrg(orgId: string, userId: string) {
-    // Returns the deleted membership or throws Prisma P2025 if not found.
-    return this._userOrg.model.userOrganization.delete({
-      where: {
-        userId_organizationId: {
-          userId,
-          organizationId: orgId,
-        },
-      },
-    });
+    return this.deleteTeamMember(orgId, userId);
   }
 
   async adminUpdateUser(
@@ -590,6 +970,7 @@ export class OrganizationRepository {
       await this._userOrg.model.userOrganization.update({
         where: {
           userId_organizationId: { userId, organizationId: orgId },
+          organization: { deletedAt: null },
         },
         data: { role: updates.role },
       });

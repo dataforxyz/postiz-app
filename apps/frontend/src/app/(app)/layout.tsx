@@ -6,17 +6,18 @@ import 'react-tooltip/dist/react-tooltip.css';
 import '@copilotkit/react-ui/styles.css';
 import LayoutContext from '@gitroom/frontend/components/layout/layout.context';
 import { ReactNode } from 'react';
-import { Plus_Jakarta_Sans } from 'next/font/google';
+import { jakartaSans } from '@gitroom/frontend/fonts/plus-jakarta-sans/plus.jakarta.sans.font';
 import PlausibleProvider from 'next-plausible';
 import clsx from 'clsx';
 import { VariableContextComponent } from '@gitroom/react/helpers/variable.context';
-import { Fragment } from 'react';
-import { PHProvider } from '@gitroom/react/helpers/posthog';
 import UtmSaver from '@gitroom/helpers/utils/utm.saver';
 import { DubAnalytics } from '@gitroom/frontend/components/layout/dubAnalytics';
 import { FacebookComponent } from '@gitroom/frontend/components/layout/facebook.component';
+import { XPixelComponent } from '@gitroom/frontend/components/layout/x.pixel.component';
+import { LinkedInPixelComponent } from '@gitroom/frontend/components/layout/linkedin.pixel.component';
 import { GoogleTagManagerComponent } from '@gitroom/frontend/components/layout/gtm.component';
 import { cookies } from 'next/headers';
+import { automationsEnabled } from '@gitroom/helpers/utils/automations.enabled';
 import {
   cookieName,
   fallbackLng,
@@ -25,26 +26,26 @@ import { HtmlComponent } from '@gitroom/frontend/components/layout/html.componen
 import Script from 'next/script';
 import { ChangeDirClient } from '@gitroom/frontend/components/new-layout/change.dir.client';
 
-const jakartaSans = Plus_Jakarta_Sans({
-  weight: ['600', '500'],
-  style: ['normal', 'italic'],
-  subsets: ['latin'],
-});
-
 export default async function AppLayout({ children }: { children: ReactNode }) {
   const cookieStore = await cookies();
   const language = cookieStore.get(cookieName)?.value || fallbackLng;
-  const Plausible = !!process.env.STRIPE_PUBLISHABLE_KEY
-    ? PlausibleProvider
-    : Fragment;
+  const plausibleDomain = process.env.PLAUSIBLE_DOMAIN?.trim();
+  const dubDomain = process.env.DUB_ANALYTICS_DOMAIN?.trim();
+  const utmTracking = process.env.ENABLE_UTM_TRACKING === 'true';
+  const datafastId = process.env.DATAFAST_WEBSITE_ID?.trim();
+  const content = (
+    <LayoutContext>
+      {utmTracking && <UtmSaver />}
+      {children}
+    </LayoutContext>
+  );
   return (
     <html>
       <head>
         <link rel="icon" href="/favicon.ico" sizes="any" />
-        {!!process.env.DATAFAST_WEBSITE_ID && (
+        {!!datafastId && (
           <Script
-            data-website-id={process.env.DATAFAST_WEBSITE_ID}
-            data-domain="postiz.com"
+            data-website-id={datafastId}
             src="https://datafa.st/js/script.js"
             strategy="afterInteractive"
           />
@@ -58,7 +59,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           storageProvider={
             process.env.STORAGE_PROVIDER! as 'local' | 'cloudflare'
           }
-          environment={process.env.NODE_ENV!}
+          environment={process.env.SENTRY_ENVIRONMENT || process.env.NODE_ENV!}
           backendUrl={process.env.NEXT_PUBLIC_BACKEND_URL!}
           plontoKey={process.env.NEXT_PUBLIC_POLOTNO!}
           stripeClient={process.env.STRIPE_PUBLISHABLE_KEY!}
@@ -75,10 +76,25 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           cloudflareUrl={process.env.CLOUDFLARE_BUCKET_URL || ''}
           mainUrl={process.env.MAIN_URL || ''}
           mcpUrl={process.env.MCP_URL}
-          dub={!!process.env.STRIPE_PUBLISHABLE_KEY}
-          facebookPixel={process.env.NEXT_PUBLIC_FACEBOOK_PIXEL!}
+          dub={!!dubDomain}
+          dubDomain={dubDomain}
+          plausibleEnabled={!!plausibleDomain}
+          utmTracking={utmTracking}
+          datafast={!!datafastId}
+          clippingEnabled={process.env.ENABLE_CLIPPING === 'true'}
+          selfServiceAccountDeletion={
+            process.env.ENABLE_SELF_SERVICE_ACCOUNT_DELETION === 'true'
+          }
+          facebookPixel={process.env.NEXT_PUBLIC_FACEBOOK_PIXEL || ''}
+          xPixel={process.env.NEXT_PUBLIC_X_PIXEL || ''}
+          xPixelEvents={process.env.NEXT_PUBLIC_X_PIXEL_EVENTS || ''}
+          linkedinPixel={process.env.NEXT_PUBLIC_LINKEDIN_PIXEL || ''}
+          linkedinPixelEvents={
+            process.env.NEXT_PUBLIC_LINKEDIN_PIXEL_EVENTS || ''
+          }
           telegramBotName={process.env.TELEGRAM_BOT_NAME!}
           neynarClientId={process.env.NEYNAR_CLIENT_ID!}
+          appleClientId={process.env.APPLE_CLIENT_ID!}
           isSecured={!process.env.NOT_SECURED}
           disableImageCompression={!!process.env.DISABLE_IMAGE_COMPRESSION}
           disableXAnalytics={!!process.env.DISABLE_X_ANALYTICS}
@@ -87,34 +103,28 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           googleAdsId={process.env.NEXT_PUBLIC_GTM_ID}
           googleAdsTrialTracking={process.env.NEXT_PUBLIC_TRACKING_TRIAL}
           language={language}
-          transloadit={
-            process.env.TRANSLOADIT_AUTH && process.env.TRANSLOADIT_TEMPLATE
-              ? [
-                  process.env.TRANSLOADIT_AUTH!,
-                  process.env.TRANSLOADIT_TEMPLATE!,
-                ]
-              : []
+          recaptchaSiteKey={process.env.RECAPTCHA_SITE_KEY || ''}
+          automations={automationsEnabled()}
+          mediaProcessing={
+            process.env.STORAGE_PROVIDER === 'cloudflare' &&
+            !!process.env.RUNPOD_API_KEY &&
+            !!process.env.RUNPOD_ENDPOINT_ID
           }
         >
           <SentryComponent>
-            {/*<SetTimezone />*/}
             <HtmlComponent />
             <DubAnalytics />
             <FacebookComponent />
+            <XPixelComponent />
+            <LinkedInPixelComponent />
             <GoogleTagManagerComponent gtmId={process.env.NEXT_PUBLIC_GTM_ID} />
-            <Plausible
-              domain={!!process.env.IS_GENERAL ? 'postiz.com' : 'gitroom.com'}
-            >
-              <PHProvider
-                phkey={process.env.NEXT_PUBLIC_POSTHOG_KEY}
-                host={process.env.NEXT_PUBLIC_POSTHOG_HOST}
-              >
-                <LayoutContext>
-                  <UtmSaver />
-                  {children}
-                </LayoutContext>
-              </PHProvider>
-            </Plausible>
+            {plausibleDomain ? (
+              <PlausibleProvider domain={plausibleDomain}>
+                {content}
+              </PlausibleProvider>
+            ) : (
+              content
+            )}
           </SentryComponent>
         </VariableContextComponent>
       </body>

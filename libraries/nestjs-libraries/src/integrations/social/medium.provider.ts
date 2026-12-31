@@ -7,7 +7,7 @@ import {
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import dayjs from 'dayjs';
 import { Integration } from '@prisma/client';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import { MediumSettingsDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/medium.settings.dto';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
@@ -25,10 +25,10 @@ export class MediumProvider extends SocialAbstract implements SocialProvider {
   }
 
   async generateAuthUrl() {
-    const state = makeId(6);
+    const state = makeSecureId(6);
     return {
       url: state,
-      codeVerifier: makeId(10),
+      codeVerifier: makeSecureId(10),
       state,
     };
   }
@@ -87,7 +87,16 @@ export class MediumProvider extends SocialAbstract implements SocialProvider {
     }
   }
 
-  @Tool({ description: 'List of publications', dataSchema: [] })
+  @Tool({
+    description: 'List of publications',
+    dataSchema: [],
+    mcp: {
+      title: 'List Publications',
+      name: 'publicationsList',
+      description:
+        'List the Medium publications of the user a story can be published to',
+    },
+  })
   async publications(accessToken: string, _: any, id: string) {
     const { data } = await (
       await fetch(`https://api.medium.com/v1/users/${id}/publications`, {

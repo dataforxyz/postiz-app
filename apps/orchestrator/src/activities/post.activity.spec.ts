@@ -40,10 +40,369 @@ jest.mock('@gitroom/nestjs-libraries/redis/redis.service', () => ({
   ioRedis: {},
 }));
 
+jest.mock('@temporalio/activity', () => ({
+  ...jest.requireActual('@temporalio/activity'),
+  activityInfo: () => ({
+    workflowExecution: { workflowId: 'post_p', runId: 'original' },
+  }),
+}));
+
 import { webhookTransport } from '@gitroom/nestjs-libraries/dtos/webhooks/webhook.transport';
 import { PostActivity } from './post.activity';
 
+describe('PostActivity missing post sweep', () => {
+  it('rechecks queued rows before signalling the current workflow version', async () => {
+    const posts = {
+      searchForMissingThreeHoursPosts: jest.fn().mockResolvedValue(
+        ['published', 'gone', 'due'].map((id) => ({
+          id,
+          organizationId: 'org',
+          integration: { providerIdentifier: 'example-page' },
+        }))
+      ),
+      getPostState: jest
+        .fn()
+        .mockResolvedValueOnce({ state: 'PUBLISHED' })
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ state: 'QUEUE' }),
+    };
+    const signalWithStart = jest.fn();
+    const temporal = {
+      client: { getRawClient: () => ({ workflow: { signalWithStart } }) },
+    };
+    const activity = new PostActivity(
+      posts as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      temporal as any,
+      {} as any
+    );
+    await activity.searchForMissingThreeHoursPosts();
+    expect(signalWithStart).toHaveBeenCalledTimes(1);
+    expect(signalWithStart).toHaveBeenCalledWith(
+      'postWorkflowV113',
+      expect.objectContaining({
+        workflowId: 'post_due',
+        workflowIdConflictPolicy: 'USE_EXISTING',
+        signal: 'poke',
+        args: [{ organizationId: 'org', postId: 'due', taskQueue: 'example' }],
+      })
+    );
+  });
+});
+
+describe('PostActivity workflow compatibility', () => {
+  it.each(['TERMINATED', 'RUNNING'])(
+    'checks the legacy run after a calendar move finishes with the original %s',
+    async (status) => {
+      const integration = {
+        id: 'channel',
+        organizationId: 'org',
+        providerIdentifier: 'example',
+      };
+      let current = 'RUNNING';
+      const posts = {
+        updateTags: async () => [],
+        waitForScheduleChange: jest.fn(async () => {
+          current = status;
+        }),
+      };
+      const getWorkflowHandle = jest.fn(async () => ({
+        describe: async () => ({ status: { name: current } }),
+      }));
+      const provider = { post: jest.fn().mockResolvedValue([]) };
+      const activity = new PostActivity(
+        posts as any,
+        {} as any,
+        { getSocialIntegration: () => provider } as any,
+        { decryptTokens: async () => integration } as any,
+        {} as any,
+        {} as any,
+        { client: { getWorkflowHandle } } as any,
+        { getSubscription: async () => ({}) } as any
+      );
+      const publish = activity.postSocial(integration as any, [
+        { id: 'p' } as any,
+      ]);
+      if (status === 'RUNNING') {
+        await expect(publish).resolves.toEqual([]);
+        expect(provider.post).toHaveBeenCalledTimes(1);
+      } else {
+        await expect(publish).rejects.toMatchObject({ type: 'bad_body' });
+        expect(provider.post).not.toHaveBeenCalled();
+      }
+      expect(posts.waitForScheduleChange).toHaveBeenCalledWith('org', 'p');
+      expect(getWorkflowHandle).toHaveBeenCalledWith('post_p', 'original');
+    }
+  );
+
+  it.each(['pending', 'success'])(
+    'waits for a saved root before starting a streak for a %s result from postSocialPending',
+    async (status) => {
+      const integration = {
+        id: 'channel',
+        organizationId: 'org',
+        providerIdentifier: 'example',
+      };
+      const response = [
+        { id: 'post', status, pendingData: { prepared: true } },
+      ];
+      const posts = {
+        updateTags: async () => [],
+        updatePost: jest
+          .fn()
+          .mockRejectedValueOnce(new Error('not saved'))
+          .mockResolvedValueOnce({ organizationId: 'org', parentPostId: null })
+          .mockResolvedValueOnce({
+            organizationId: 'org',
+            parentPostId: 'post',
+          }),
+      };
+      const workflow = {
+        getHandle: jest.fn(() => ({ describe: async () => undefined })),
+        start: jest.fn(),
+      };
+      const activity = new PostActivity(
+        posts as any,
+        {} as any,
+        {
+          getSocialIntegration: () => ({ postPending: async () => response }),
+        } as any,
+        { decryptTokens: async () => integration } as any,
+        {} as any,
+        {} as any,
+        { client: { getRawClient: () => ({ workflow }) } } as any,
+        { getSubscription: async () => ({}) } as any
+      );
+      await expect(
+        activity.postSocialPending(integration as any, [])
+      ).resolves.toEqual(response);
+      expect(workflow.getHandle).not.toHaveBeenCalled();
+      await expect(activity.updatePost('post', 'id', 'url')).rejects.toThrow(
+        'not saved'
+      );
+      expect(workflow.getHandle).not.toHaveBeenCalled();
+
+      await activity.updatePost('post', 'id', 'url');
+      await activity.updatePost('comment', 'reply', 'reply-url');
+      expect(workflow.getHandle).toHaveBeenCalledTimes(1);
+      expect(workflow.start).toHaveBeenCalledTimes(1);
+      expect(workflow.start).toHaveBeenCalledWith(
+        'streakWorkflowV2',
+        expect.objectContaining({
+          args: [{ organizationId: 'org' }],
+          workflowId: 'streak_org',
+          workflowIdConflictPolicy: 'USE_EXISTING',
+        })
+      );
+    }
+  );
+
+  it.each([
+    ['streakWorkflow', 'TERMINATE_EXISTING'],
+    ['streakWorkflowV2', undefined],
+    [undefined, 'USE_EXISTING'],
+  ])(
+    'renews only the old streak timer after a publication with %p running',
+    async (type, policy) => {
+      const integration = {
+        id: 'channel',
+        organizationId: 'org',
+        providerIdentifier: 'example',
+      };
+      const published = [{ id: 'post', postId: 'release', releaseURL: 'url' }];
+      const provider = {
+        post: jest.fn().mockResolvedValue(published),
+        postPending: jest.fn(),
+      };
+      const workflow = {
+        getHandle: jest.fn(() => ({
+          describe: async () =>
+            type ? { type, status: { name: 'RUNNING' } } : undefined,
+        })),
+        start: jest.fn().mockRejectedValue(new Error('best effort')),
+      };
+      const activity = new PostActivity(
+        { updateTags: async () => [] } as any,
+        {} as any,
+        { getSocialIntegration: () => provider } as any,
+        { decryptTokens: async () => integration } as any,
+        {} as any,
+        {} as any,
+        { client: { getRawClient: () => ({ workflow }) } } as any,
+        { getSubscription: async () => ({}) } as any
+      );
+      await expect(
+        activity.postSocial(integration as any, [])
+      ).resolves.toEqual(published);
+      expect(provider.post).toHaveBeenCalledTimes(1);
+      expect(provider.postPending).not.toHaveBeenCalled();
+      expect(workflow.getHandle).toHaveBeenCalledWith('streak_org');
+      if (policy) {
+        expect(workflow.start).toHaveBeenCalledWith(
+          'streakWorkflowV2',
+          expect.objectContaining({
+            workflowId: 'streak_org',
+            workflowIdConflictPolicy: policy,
+          })
+        );
+      } else {
+        expect(workflow.start).not.toHaveBeenCalled();
+      }
+    }
+  );
+});
+
+describe('PostActivity recurring recovery', () => {
+  const now = Date.parse('2026-11-07T12:00:00Z');
+  const anchor = new Date(now - 3 * 60 * 60 * 1000);
+  const previousStripe = process.env.STRIPE_SECRET_KEY;
+
+  beforeEach(() => {
+    delete process.env.STRIPE_SECRET_KEY;
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (previousStripe === undefined) delete process.env.STRIPE_SECRET_KEY;
+    else process.env.STRIPE_SECRET_KEY = previousStripe;
+  });
+
+  it.each([
+    ['missed first publication', 'QUEUE', null, anchor],
+    [
+      'already-published recurring anchor',
+      'QUEUE',
+      'provider-publication',
+      new Date(anchor.getTime() + 24 * 60 * 60 * 1000),
+    ],
+    ['running repeat chain', 'PUBLISHED', 'provider-publication', anchor],
+  ])(
+    'preserves recovery semantics for %s',
+    async (_name, state, releaseId, expectedDate) => {
+      const root = {
+        id: 'recurring-root',
+        state,
+        releaseId,
+        publishDate: anchor,
+        intervalInDays: 1,
+        deletedAt: null,
+      };
+      const comment = {
+        id: 'comment',
+        publishDate: anchor,
+        parentPostId: root.id,
+      };
+      const posts = {
+        waitForScheduleChange: jest.fn(),
+        getPostById: jest.fn().mockResolvedValue(root),
+        getPostsRecursively: jest.fn().mockResolvedValue([root, comment]),
+      };
+      const activity = new PostActivity(
+        posts as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+      expect(await activity.getPost('org', root.id)).toMatchObject({
+        publishDate: expectedDate,
+      });
+      const rows = await activity.getPostsList('org', root.id);
+      expect(posts.waitForScheduleChange).toHaveBeenCalledTimes(2);
+      expect(
+        posts.waitForScheduleChange.mock.invocationCallOrder[0]
+      ).toBeLessThan(posts.getPostById.mock.invocationCallOrder[0]);
+      expect(
+        posts.waitForScheduleChange.mock.invocationCallOrder[1]
+      ).toBeLessThan(posts.getPostsRecursively.mock.invocationCallOrder[0]);
+      expect(rows[0]).toMatchObject({ publishDate: expectedDate });
+      expect(rows[1]).toMatchObject({ id: comment.id, publishDate: anchor });
+      expect(root.publishDate).toEqual(anchor);
+    }
+  );
+});
+
 describe('PostActivity customer webhook delivery', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it('skips a legacy webhook if there is no unique matching publication', async () => {
+    const warning = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const activity = new PostActivity(
+        { getPostByForWebhookId: async () => [] } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {
+          getWebhooksForDelivery: async () => [
+            { url: 'https://webhook.example/post', integrations: [] },
+          ],
+        } as any,
+        {} as any,
+        {} as any
+      );
+      await activity.sendWebhooks('missing', 'org', 'channel');
+      expect(warning).toHaveBeenCalled();
+      expect(webhookTransport.sendJson).not.toHaveBeenCalled();
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('skips this instance and lets other destinations finish after a delivery failure', async () => {
+    const original = process.env.FRONTEND_URL;
+    process.env.FRONTEND_URL = 'https://instance.example';
+    try {
+      const posts = {
+        getPostByForWebhookId: jest.fn().mockResolvedValue([{ id: 'post' }]),
+      };
+      const webhooks = {
+        getWebhooksForDelivery: jest.fn().mockResolvedValue(
+          ['instance', 'fails', 'works'].map((host) => ({
+            url: 'https://' + host + '.example/hook',
+            integrations: [],
+          }))
+        ),
+      };
+      const send = jest.mocked(webhookTransport.sendJson);
+      send.mockRejectedValueOnce(new Error('fixture'));
+      const activity = new PostActivity(
+        posts as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        webhooks as any,
+        {} as any,
+        {} as any
+      );
+      await activity.sendWebhooks('release', 'org', 'channel');
+      expect(posts.getPostByForWebhookId).toHaveBeenCalledWith(
+        'release',
+        'channel',
+        'org',
+        'release'
+      );
+      expect(send.mock.calls.map(([url]) => url)).toEqual([
+        'https://fails.example/hook',
+        'https://works.example/hook',
+      ]);
+    } finally {
+      if (original === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = original;
+    }
+  });
+
   it('uses the hardened transport with the unchanged payload and filtering', async () => {
     const post = [
       {
@@ -87,10 +446,15 @@ describe('PostActivity customer webhook delivery', () => {
       {} as any
     );
 
-    await activity.sendWebhooks('post-1', 'org-1', 'integration-1');
+    await activity.sendWebhooks('post-1', 'org-1', 'integration-1', 'internal');
 
     expect(webhookService.getWebhooksForDelivery).toHaveBeenCalledWith('org-1');
-    expect(postService.getPostByForWebhookId).toHaveBeenCalledWith('post-1');
+    expect(postService.getPostByForWebhookId).toHaveBeenCalledWith(
+      'post-1',
+      'integration-1',
+      'org-1',
+      'internal'
+    );
     expect(sendJson).toHaveBeenCalledTimes(2);
     expect(sendJson).toHaveBeenCalledWith('https://all.example/hook', post);
     expect(sendJson).toHaveBeenCalledWith(
@@ -121,7 +485,9 @@ describe('PostActivity error recording and TikTok video ID lookup', () => {
       {} as any
     );
 
-    await activity.recordPostError('post-1', 'transient failure', [{ id: 'post-1' }]);
+    await activity.recordPostError('post-1', 'transient failure', [
+      { id: 'post-1' },
+    ]);
 
     expect(postService.recordPostError).toHaveBeenCalledWith(
       'post-1',
@@ -137,6 +503,9 @@ describe('PostActivity error recording and TikTok video ID lookup', () => {
         id: 'post-1',
         state: 'PUBLISHED',
         deletedAt: null,
+        integrationId: 'int-1',
+        releaseURL: 'https://www.tiktok.com/@creator',
+        publishedAt: new Date('2026-11-01T00:00:00Z'),
         releaseId: 'v_pub_file~v2-1.abc',
       }),
       updatePublishedReleaseIfMatching: jest.fn().mockResolvedValue(true),
@@ -198,7 +567,13 @@ describe('PostActivity error recording and TikTok video ID lookup', () => {
       'post-1',
       'v_pub_file~v2-1.abc',
       '7482910384756192519',
-      'https://www.tiktok.com/@fresh_creator/video/7482910384756192519'
+      'https://www.tiktok.com/@fresh_creator/video/7482910384756192519',
+      {
+        organizationId: 'org-1',
+        integrationId: 'int-1',
+        releaseURL: 'https://www.tiktok.com/@creator',
+        publishedAt: new Date('2026-11-01T00:00:00Z'),
+      }
     );
     expect(resolved).toEqual({
       status: 'resolved',
@@ -260,6 +635,9 @@ describe('PostActivity error recording and TikTok video ID lookup', () => {
         id: 'post-1',
         state: 'PUBLISHED',
         deletedAt: null,
+        integrationId: 'int-1',
+        releaseURL: 'https://www.tiktok.com/@creator',
+        publishedAt: new Date('2026-11-01T00:00:00Z'),
         releaseId: 'v_pub_file~v2-1.abc',
       }),
       updatePublishedReleaseIfMatching: jest.fn().mockResolvedValue(false),
@@ -317,6 +695,9 @@ describe('PostActivity error recording and TikTok video ID lookup', () => {
         id: 'post-1',
         state: 'PUBLISHED',
         deletedAt: null,
+        integrationId: 'int-1',
+        releaseURL: 'https://www.tiktok.com/@creator',
+        publishedAt: new Date('2026-11-01T00:00:00Z'),
         releaseId: 'v_pub_file~v2-1.abc',
       }),
       updatePublishedReleaseIfMatching: jest.fn(),

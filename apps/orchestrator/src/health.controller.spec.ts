@@ -13,7 +13,12 @@ import { HealthController } from './health.controller';
 import { startupFailure } from './startup-failure';
 
 jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
-  socialIntegrationList: [{ identifier: 'facebook' }],
+  socialIntegrationList: [
+    { identifier: 'facebook', maxConcurrentJob: 5 },
+    { identifier: 'facebook-page' },
+    { identifier: 'example' },
+    { identifier: 'excluded' },
+  ],
 }));
 
 function options(isWorker: boolean): TemporalOptions {
@@ -28,6 +33,48 @@ function options(isWorker: boolean): TemporalOptions {
 
 describe('Temporal startup', () => {
   afterEach(() => jest.restoreAllMocks());
+
+  it('registers workflow code only on main and divides capped provider queues independently of email rates', () => {
+    const original = process.env;
+    process.env = {
+      ...original,
+      EXCLUDE_QUEUE: ' excluded ',
+      WORKER_CONCURRENCY_DIVIDER: '2',
+    };
+    try {
+      const workers = options(true).workers!;
+      expect(workers.map((w) => w.taskQueue)).toEqual([
+        'main',
+        'facebook',
+        'example',
+        'email',
+        'email-bulk',
+      ]);
+      expect(
+        workers.filter((w) => w.workflowsPath).map((w) => w.taskQueue)
+      ).toEqual(['main']);
+      const byQueue = (name: string) =>
+        workers.find((w) => w.taskQueue === name)!.workerOptions;
+      expect(byQueue('facebook')).toMatchObject({
+        maxConcurrentActivityTaskExecutions: 2,
+        maxHeartbeatThrottleInterval: '15s',
+      });
+      expect(byQueue('main')).not.toHaveProperty(
+        'maxConcurrentActivityTaskExecutions'
+      );
+      expect(byQueue('example')).not.toHaveProperty(
+        'maxConcurrentActivityTaskExecutions'
+      );
+      expect(byQueue('email')).toMatchObject({
+        maxTaskQueueActivitiesPerSecond: 3,
+      });
+      expect(byQueue('email-bulk')).toMatchObject({
+        maxTaskQueueActivitiesPerSecond: 2,
+      });
+    } finally {
+      process.env = original;
+    }
+  });
 
   it('rejects worker initialization when Temporal refuses the connection', async () => {
     const failure = new Error('connection refused');

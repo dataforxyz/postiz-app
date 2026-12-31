@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -10,23 +11,28 @@ import {
   Query,
   Req,
   UploadedFile,
-  UseInterceptors,
-  UsePipes,
+  UseFilters,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { CustomFileValidationPipe } from '@gitroom/nestjs-libraries/upload/custom.upload.validation';
+import { streamUploadOptions } from '@gitroom/nestjs-libraries/upload/multer.stream.engine';
+import { omit } from 'lodash';
 import { ApiTags } from '@nestjs/swagger';
 import { GetOrgFromRequest } from '@gitroom/nestjs-libraries/user/org.from.request';
+import { GetIncludeDeletedFromRequest } from '@gitroom/nestjs-libraries/user/include.deleted.from.request';
+import { GetOAuthUserIdFromRequest } from '@gitroom/nestjs-libraries/user/oauth.user.id.from.request';
 import { Organization } from '@prisma/client';
 import { State } from '@prisma/client';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { CheckPolicies } from '@gitroom/backend/services/auth/permissions/permissions.ability';
 import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/posts.service';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { MediaService } from '@gitroom/nestjs-libraries/database/prisma/media/media.service';
 import { GetPostsDto } from '@gitroom/nestjs-libraries/dtos/posts/get.posts.dto';
 import { ChangePostStatusDto } from '@gitroom/nestjs-libraries/dtos/posts/change.post.status.dto';
+import { UpdatePostSettingsDto } from '@gitroom/nestjs-libraries/dtos/posts/update.post.settings.dto';
+import { UpdatePostAttachmentsDto } from '@gitroom/nestjs-libraries/dtos/posts/update.post.attachments.dto';
+import { UpdatePostDateDto } from '@gitroom/nestjs-libraries/dtos/posts/update.post.date.dto';
 import {
   AuthorizationActions,
   Sections,
@@ -34,23 +40,12 @@ import {
 import { VideoDto } from '@gitroom/nestjs-libraries/dtos/videos/video.dto';
 import { VideoFunctionDto } from '@gitroom/nestjs-libraries/dtos/videos/video.function.dto';
 import { UploadDto } from '@gitroom/nestjs-libraries/dtos/media/upload.dto';
+import { GetMediaDto } from '@gitroom/nestjs-libraries/dtos/media/get.media.dto';
+import { ClippingDto } from '@gitroom/nestjs-libraries/dtos/clipping/clipping.dto';
+import { ConnectLinkDto } from '@gitroom/nestjs-libraries/dtos/integrations/connect.link.dto';
+import { ClippingService } from '@gitroom/nestjs-libraries/database/prisma/clipping/clipping.service';
 import { NotificationService } from '@gitroom/nestjs-libraries/database/prisma/notifications/notification.service';
 import { GetNotificationsDto } from '@gitroom/nestjs-libraries/dtos/notifications/get.notifications.dto';
-import { Readable } from 'stream';
-import { ssrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const { fromBuffer } = require('file-type');
-
-const PUBLIC_API_ALLOWED_MIME = new Set<string>([
-  'image/jpeg',
-  'image/png',
-  'image/gif',
-  'image/webp',
-  'image/avif',
-  'image/bmp',
-  'image/tiff',
-  'video/mp4',
-]);
 import * as Sentry from '@sentry/nestjs';
 import {
   socialIntegrationList,
@@ -59,10 +54,18 @@ import {
 import { getValidationSchemas } from '@gitroom/nestjs-libraries/chat/validation.schemas.helper';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import { PostValidationException } from '@gitroom/backend/api/routes/posts.validation.exception';
+import {
+  PostValidationException,
+  PostValidationExceptionFilter,
+} from '@gitroom/backend/api/routes/posts.validation.exception';
+import { PublicV1AuthErrorFilter } from '@gitroom/nestjs-libraries/services/public-v1-auth-error.filter';
+import { SubscriptionExceptionFilter } from '@gitroom/backend/services/auth/permissions/subscription.exception';
+import { UsersService } from '@gitroom/nestjs-libraries/database/prisma/users/users.service';
+import { SuperAdminGuard } from '@gitroom/backend/services/auth/super.admin.guard';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import {
+  RequiresOrgWideToken,
   RequiresTokenPermission,
   ScopeGuard,
 } from '@gitroom/backend/services/auth/permissions/scope.guard';
@@ -74,7 +77,14 @@ import {
   enrichPostErrorField,
 } from '@gitroom/nestjs-libraries/integrations/postiz-auth-contract';
 
-const LOCAL_RETURN_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+import { AdminStatsService } from '@gitroom/nestjs-libraries/database/prisma/admin-stats/admin-stats.service';
+import { OrganizationService } from '@gitroom/nestjs-libraries/database/prisma/organizations/organization.service';
+import { GetOrgActivityDto } from '@gitroom/nestjs-libraries/dtos/analytics/get.org.activity.dto';
+import { ResetCreditsDto } from '@gitroom/nestjs-libraries/dtos/billing/reset.credits.dto';
+import { SubscriptionService } from '@gitroom/nestjs-libraries/database/prisma/subscriptions/subscription.service';
+import dayjs from 'dayjs';
+
+const LOCAL_RETURN_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 function allowedReturnHosts() {
   return new Set(
@@ -98,6 +108,9 @@ function validatePublicReturnUrl(returnUrl?: string, returnState?: string) {
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new HttpException({ msg: 'Invalid return_url protocol' }, 400);
   }
+  if (parsed.username || parsed.password) {
+    throw new HttpException({ msg: 'Invalid return_url' }, 400);
+  }
   const hostname = parsed.hostname.toLowerCase();
   const allowed = allowedReturnHosts();
   if (!LOCAL_RETURN_HOSTS.has(hostname) && !allowed.has(hostname)) {
@@ -108,41 +121,53 @@ function validatePublicReturnUrl(returnUrl?: string, returnState?: string) {
   }
   return parsed.toString();
 }
-
 @ApiTags('Public API')
 @Controller('/public/v1')
 @UseGuards(ScopeGuard)
+// Nest tries the filters in reverse order. Preserve the specialized errors,
+// and only apply Juston's public auth response format to this controller.
+@UseFilters(
+  new PublicV1AuthErrorFilter(),
+  new SubscriptionExceptionFilter(),
+  new PostValidationExceptionFilter()
+)
 export class PublicIntegrationsController {
-  private storage = UploadFactory.createStorage();
-
   constructor(
     private _integrationService: IntegrationService,
     private _postsService: PostsService,
     private _mediaService: MediaService,
     private _notificationService: NotificationService,
     private _integrationManager: IntegrationManager,
-    private _refreshIntegrationService: RefreshIntegrationService
+    private _refreshIntegrationService: RefreshIntegrationService,
+    private _usersService: UsersService,
+    private _adminStatsService: AdminStatsService,
+    private _organizationService: OrganizationService,
+    private _clippingService: ClippingService,
+    private _subscriptionService: SubscriptionService
   ) {}
 
   @Post('/upload')
   @RequiresTokenPermission('write')
-  @UseInterceptors(FileInterceptor('file'))
-  @UsePipes(new CustomFileValidationPipe())
+  @UseInterceptors(FileInterceptor('file', streamUploadOptions()))
   async uploadSimple(
     @GetOrgFromRequest() org: Organization,
-    @UploadedFile('file') file: Express.Multer.File
+    @UploadedFile('file') file: Express.Multer.File,
+    @Body('adjust') adjust: string = 'false'
   ) {
     Sentry.metrics.count('public_api-request', 1);
     if (!file) {
       throw new HttpException({ msg: 'No file provided' }, 400);
     }
 
-    const getFile = await this.storage.uploadFile(file);
-    return this._mediaService.saveFile(
-      org.id,
-      getFile.originalname,
-      getFile.path
-    );
+    if (adjust === 'true') {
+      return this._mediaService.saveUploadedFile(
+        org.id,
+        file.filename,
+        file.path
+      );
+    }
+
+    return this._mediaService.saveFile(org.id, file.filename, file.path);
   }
 
   @Post('/upload-from-url')
@@ -152,39 +177,19 @@ export class PublicIntegrationsController {
     @Body() body: UploadDto
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    const response = await fetch(body.url, {
-      // @ts-ignore — undici option, not in lib.dom fetch types
-      dispatcher: ssrfSafeDispatcher,
-    });
-    if (!response.ok) {
-      throw new HttpException({ msg: 'Failed to fetch URL' }, 400);
+    try {
+      return await this._mediaService.uploadFromUrl(
+        org.id,
+        body.url,
+        body.adjust
+      );
+    } catch (err) {
+      // Validation failures keep this route's { msg } error shape
+      if (err instanceof BadRequestException) {
+        throw new HttpException({ msg: err.message }, 400);
+      }
+      throw err;
     }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    const detected = await fromBuffer(buffer);
-    if (!detected || !PUBLIC_API_ALLOWED_MIME.has(detected.mime)) {
-      throw new HttpException({ msg: 'Unsupported file type.' }, 400);
-    }
-    const mimetype = detected.mime;
-    const ext = detected.ext;
-
-    const getFile = await this.storage.uploadFile({
-      buffer,
-      mimetype,
-      size: buffer.length,
-      path: '',
-      fieldname: '',
-      destination: '',
-      stream: new Readable(),
-      filename: '',
-      originalname: `upload.${ext}`,
-      encoding: '',
-    });
-
-    return this._mediaService.saveFile(
-      org.id,
-      getFile.originalname,
-      getFile.path
-    );
   }
 
   @Get('/find-slot/:id')
@@ -192,14 +197,14 @@ export class PublicIntegrationsController {
   async findSlotIntegration(
     @GetOrgFromRequest() org: Organization,
     @Param('id') id: string,
-    @Req() req?: Request
+    @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
     return {
       date: await this._postsService.findFreeDateTime(
         org.id,
         id,
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       ),
     };
   }
@@ -212,15 +217,13 @@ export class PublicIntegrationsController {
     @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    const posts = await this._postsService.getPosts(
+    return this._postsService.getPostsPage(
       org.id,
       query,
-      getAllowedIntegrationIds(req as any)
+      100,
+      undefined,
+      getAllowedIntegrationIds(req)
     );
-    return {
-      posts,
-      // comments,
-    };
   }
 
   @Post('/posts')
@@ -233,10 +236,18 @@ export class PublicIntegrationsController {
   ) {
     Sentry.metrics.count('public_api-request', 1);
     const body = await this._postsService.mapTypeToPost(
-      rawBody,
+      {
+        ...rawBody,
+        // a date per channel is a dashboard feature, the public API keeps one
+        // date for the whole request. Automations are not part of the public
+        // API yet.
+        posts: Array.isArray(rawBody?.posts)
+          ? rawBody.posts.map((post: any) => omit(post, 'date', 'automationId'))
+          : rawBody?.posts,
+      },
       org.id,
       rawBody.type === 'draft',
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
     body.type = rawBody.type;
 
@@ -308,7 +319,7 @@ export class PublicIntegrationsController {
         org.id,
         body,
         creationMethod,
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       );
     } catch (err: any) {
       if (err instanceof PostValidationException) {
@@ -335,7 +346,7 @@ export class PublicIntegrationsController {
     @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    const allowedIds = getAllowedIntegrationIds(req as any);
+    const allowedIds = getAllowedIntegrationIds(req);
     const getPostById = await this._postsService.getPost(
       org.id,
       id,
@@ -356,7 +367,7 @@ export class PublicIntegrationsController {
     return this._postsService.deletePost(
       org.id,
       group,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
   }
 
@@ -367,7 +378,66 @@ export class PublicIntegrationsController {
     return { connected: true };
   }
 
+  @Get('/media')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  async getMedia(
+    @GetOrgFromRequest() org: Organization,
+    @Query() query: GetMediaDto
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const { pages, results } = await this._mediaService.getMedia(
+      org.id,
+      query.page,
+      query.search
+    );
+
+    return {
+      pages,
+      results: results.map((p) => ({
+        id: p.id,
+        name: p.name,
+        originalName: p.originalName,
+        path: p.path,
+        createdAt: p.createdAt,
+      })),
+    };
+  }
+
+  @Get('/media/:id/status')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  async getMediaStatus(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    return this._mediaService.getMediaUploadStatus(org.id, id);
+  }
+
+  // `user` is only known for OAuth app tokens; an API key belongs to the
+  // whole organization
+  @Get('/me')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  async getMe(
+    @GetOrgFromRequest() org: Organization,
+    @GetOAuthUserIdFromRequest() userId?: string
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const user = userId ? await this._usersService.getPersonal(userId) : null;
+
+    return {
+      organization: { id: org.id, name: org.name },
+      user: user
+        ? { id: user.id, name: user.name, picture: user.picture?.path || null }
+        : null,
+    };
+  }
+
   @Get('/groups')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
   async listGroups(@GetOrgFromRequest() org: Organization) {
     Sentry.metrics.count('public_api-request', 1);
     return (await this._integrationService.customers(org.id)).map(
@@ -389,17 +459,20 @@ export class PublicIntegrationsController {
     return (
       await this._integrationService.getIntegrationsList(
         org.id,
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       )
     )
       .filter((integration) => !group || integration.customer?.id === group)
       .map((integration) => ({
         id: integration.id,
-        name: integration.name,
+        name: integration.customName || integration.name,
         identifier: integration.providerIdentifier,
         picture: integration.picture,
         disabled: integration.disabled,
+        refreshNeeded: integration.refreshNeeded,
         profile: integration.profile,
+        reconnectSuggested:
+          this._integrationService.reconnectSuggested(integration),
         customer: integration.customer
           ? {
               id: integration.customer.id,
@@ -419,7 +492,7 @@ export class PublicIntegrationsController {
     const integrations =
       await this._integrationService.getIntegrationHealthList(
         org.id,
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       );
 
     return {
@@ -472,7 +545,7 @@ export class PublicIntegrationsController {
     const posts = await this._postsService.getInternalPostsByIds(
       org.id,
       postIds,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
 
     return {
@@ -540,7 +613,7 @@ export class PublicIntegrationsController {
           states: parsedStates,
           limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
         },
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       ),
     };
   }
@@ -595,7 +668,7 @@ export class PublicIntegrationsController {
               ? Math.min(parsedLimit, 5000)
               : 1000,
         },
-        getAllowedIntegrationIds(req as any)
+        getAllowedIntegrationIds(req)
       ),
     };
   }
@@ -612,6 +685,13 @@ export class PublicIntegrationsController {
     @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
+    const allowedIds = getAllowedIntegrationIds(req);
+    if (!refresh && allowedIds !== undefined) {
+      throw new HttpException(
+        { msg: 'Integration-restricted tokens cannot create connections' },
+        403
+      );
+    }
     if (
       !this._integrationManager
         .getAllowedSocialsIntegrations()
@@ -620,8 +700,17 @@ export class PublicIntegrationsController {
       throw new HttpException({ msg: 'Integration not allowed' }, 400);
     }
 
-    const integrationProvider =
-      this._integrationManager.getSocialIntegration(integration);
+    // A provider migrated via MIGRATE_PROVIDERS reconnects through its target
+    // provider's OAuth: the callback lands on the target and the channel is
+    // migrated in place (see migrateIntegration).
+    const migrateTo =
+      refresh && allowedIds === undefined
+        ? this._integrationManager.getMigrationTarget(integration)
+        : undefined;
+
+    const integrationProvider = this._integrationManager.getSocialIntegration(
+      migrateTo || integration
+    );
 
     if (integrationProvider.externalUrl) {
       throw new HttpException(
@@ -640,9 +729,9 @@ export class PublicIntegrationsController {
         await this._integrationService.getIntegrationById(
           org.id,
           refresh,
-          getAllowedIntegrationIds(req as any)
+          allowedIds
         );
-      if (!refreshIntegration) {
+      if (!refreshIntegration?.internalId || refreshIntegration.deletedAt) {
         throw new HttpException({ msg: 'Integration not found' }, 404);
       }
       if (refreshIntegration.providerIdentifier !== integration) {
@@ -663,6 +752,11 @@ export class PublicIntegrationsController {
 
       if (refreshInternalId) {
         await ioRedis.set(`refresh:${state}`, refreshInternalId, 'EX', 3600);
+        if (allowedIds !== undefined) {
+          // Outlive the verifier so expiry cannot downgrade a restricted
+          // reconnect to an unrestricted create near the end of the hour.
+          await ioRedis.set(`refreshRow:${state}`, refresh, 'EX', 3660);
+        }
       }
 
       if (validatedReturnUrl) {
@@ -671,6 +765,12 @@ export class PublicIntegrationsController {
 
       await ioRedis.set(`organization:${state}`, org.id, 'EX', 3600);
       await ioRedis.set(`login:${state}`, codeVerifier, 'EX', 3600);
+      await ioRedis.set(
+        `provider:${state}`,
+        integrationProvider.identifier,
+        'EX',
+        3600
+      );
 
       return { url };
     } catch (err) {
@@ -678,8 +778,147 @@ export class PublicIntegrationsController {
     }
   }
 
+  // Unlike /social/:integration, the URL is a Postiz page: the person reads
+  // what connecting the channel means before they are sent to the platform.
+  // The channel limit is checked again when they continue from that page
+  @Post('/integrations/connect')
+  @RequiresTokenPermission('write')
+  @RequiresOrgWideToken()
+  @CheckPolicies(
+    [AuthorizationActions.Create, Sections.CHANNEL],
+    [AuthorizationActions.Create, Sections.ADMIN]
+  )
+  async createConnectLink(
+    @GetOrgFromRequest() org: Organization,
+    @Body() body: ConnectLinkDto
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const redirectUrl = validatePublicReturnUrl(body.redirectUrl);
+    try {
+      return await this._integrationService.createConnectLink(
+        org.id,
+        body.integration,
+        redirectUrl,
+        body.allowMultiple
+      );
+    } catch (err) {
+      // Refused integrations keep this route's { msg } error shape
+      if (err instanceof HttpException) {
+        throw new HttpException({ msg: err.message }, err.getStatus());
+      }
+      throw err;
+    }
+  }
+
+  @Get('/users')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async listUsers(
+    @GetOrgFromRequest() org: Organization,
+    @Query('name') name: string
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const term = name?.trim();
+
+    if (!term) {
+      throw new HttpException({ msg: 'A search term is required' }, 400);
+    }
+
+    return this._usersService.getImpersonateUser(term);
+  }
+
+  @Get('/debug/posts/:id')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async getPostTimeline(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const timeline = await this._postsService.getPostTimeline(id, org.id);
+
+    if (!timeline) {
+      throw new HttpException({ msg: 'Post not found' }, 404);
+    }
+
+    return timeline;
+  }
+
+  @Get('/debug/account')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async getAccountOverview(@GetOrgFromRequest() org: Organization) {
+    Sentry.metrics.count('public_api-request', 1);
+    const account = await this._organizationService.getAccountOverview(org.id);
+
+    if (!account) {
+      throw new HttpException({ msg: 'Organization not found' }, 404);
+    }
+
+    return account;
+  }
+
+  @Get('/debug/channels')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async getChannelHealth(
+    @GetOrgFromRequest() org: Organization,
+    @GetIncludeDeletedFromRequest() includeDeleted: boolean
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    return this._integrationService.getChannelHealth(org.id, includeDeleted);
+  }
+
+  @Get('/debug/activity')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async getOrgActivity(
+    @GetOrgFromRequest() org: Organization,
+    @GetIncludeDeletedFromRequest() includeDeleted: boolean,
+    @Query() query: GetOrgActivityDto
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+
+    const from = query.from ? dayjs(query.from) : dayjs().subtract(30, 'day');
+    const to = query.to ? dayjs(query.to) : dayjs();
+
+    return this._adminStatsService.getOrgActivity({
+      organizationId: org.id,
+      from: from.startOf('day').toDate(),
+      to: to.endOf('day').toDate(),
+      includeDeleted,
+    });
+  }
+
+  @Post('/credits/reset')
+  @RequiresTokenPermission('write')
+  @RequiresOrgWideToken()
+  @UseGuards(SuperAdminGuard)
+  async resetCredits(
+    @GetOrgFromRequest() org: Organization,
+    @Body() body: ResetCreditsDto
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    const reset = await this._subscriptionService.resetCredits(
+      org.id,
+      body.type
+    );
+
+    if (!reset) {
+      throw new HttpException({ msg: 'No subscription found' }, 404);
+    }
+
+    return reset;
+  }
+
   @Get('/notifications')
   @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
   async getNotifications(
     @GetOrgFromRequest() org: Organization,
     @Query() query: GetNotificationsDto
@@ -693,6 +932,7 @@ export class PublicIntegrationsController {
 
   @Post('/generate-video')
   @RequiresTokenPermission('write')
+  @RequiresOrgWideToken()
   generateVideo(
     @GetOrgFromRequest() org: Organization,
     @Body() body: VideoDto
@@ -702,7 +942,8 @@ export class PublicIntegrationsController {
   }
 
   @Post('/video/function')
-  @RequiresTokenPermission('read')
+  @RequiresTokenPermission('write')
+  @RequiresOrgWideToken()
   videoFunction(@Body() body: VideoFunctionDto) {
     Sentry.metrics.count('public_api-request', 1);
     return this._mediaService.videoFunction(
@@ -710,6 +951,45 @@ export class PublicIntegrationsController {
       body.functionName,
       body.params
     );
+  }
+
+  private requireClipping() {
+    if (process.env.ENABLE_CLIPPING !== 'true') {
+      throw new HttpException({ msg: 'Clipping is disabled' }, 404);
+    }
+  }
+
+  @Post('/clipping')
+  @RequiresTokenPermission('write')
+  @RequiresOrgWideToken()
+  startClipping(
+    @GetOrgFromRequest() org: Organization,
+    @Body() body: ClippingDto
+  ) {
+    this.requireClipping();
+    Sentry.metrics.count('public_api-request', 1);
+    return this._clippingService.startClipping(org, body);
+  }
+
+  @Get('/clipping')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  getClippings(
+    @GetOrgFromRequest() org: Organization,
+    @Query('page') page: number
+  ) {
+    this.requireClipping();
+    Sentry.metrics.count('public_api-request', 1);
+    return this._clippingService.getClippings(org.id, page);
+  }
+
+  @Get('/clipping/:id')
+  @RequiresTokenPermission('read')
+  @RequiresOrgWideToken()
+  getClipping(@GetOrgFromRequest() org: Organization, @Param('id') id: string) {
+    this.requireClipping();
+    Sentry.metrics.count('public_api-request', 1);
+    return this._clippingService.getClipping(org.id, id);
   }
 
   @Delete('/integrations/:id')
@@ -720,7 +1000,7 @@ export class PublicIntegrationsController {
     @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
-    const allowedIds = getAllowedIntegrationIds(req as any);
+    const allowedIds = getAllowedIntegrationIds(req);
     const isTherePosts = await this._integrationService.getPostsForChannel(
       org.id,
       id,
@@ -748,7 +1028,7 @@ export class PublicIntegrationsController {
     const loadIntegration = await this._integrationService.getIntegrationById(
       org.id,
       id,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
 
     if (!loadIntegration) {
@@ -799,7 +1079,61 @@ export class PublicIntegrationsController {
       org.id,
       id,
       false,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
+    );
+  }
+
+  @Put('/posts/:id/settings')
+  @RequiresTokenPermission('write')
+  async updatePostSettings(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Body() body: UpdatePostSettingsDto,
+    @Req() req: Request
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    return this._postsService.updatePostSettings(
+      org.id,
+      id,
+      body.settings,
+      'API',
+      getAllowedIntegrationIds(req)
+    );
+  }
+
+  @Put('/posts/:id/attachments')
+  @RequiresTokenPermission('write')
+  async updatePostAttachments(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Body() body: UpdatePostAttachmentsDto,
+    @Req() req: Request
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    return this._postsService.updatePostAttachments(
+      org.id,
+      id,
+      body.attachments,
+      'API',
+      getAllowedIntegrationIds(req)
+    );
+  }
+
+  @Put('/posts/:id/date')
+  @RequiresTokenPermission('write')
+  async updatePostDate(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Body() body: UpdatePostDateDto,
+    @Req() req: Request
+  ) {
+    Sentry.metrics.count('public_api-request', 1);
+    return this._postsService.updatePostDate(
+      org.id,
+      id,
+      body.date,
+      body.timezone,
+      getAllowedIntegrationIds(req)
     );
   }
 
@@ -816,7 +1150,7 @@ export class PublicIntegrationsController {
       org.id,
       id,
       body.status,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
   }
 
@@ -833,9 +1167,14 @@ export class PublicIntegrationsController {
       org.id,
       id,
       false,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
-    return this._postsService.updateReleaseId(org.id, id, releaseId);
+    const { batchId, ...post } = await this._postsService.updateReleaseId(
+      org.id,
+      id,
+      releaseId
+    );
+    return post;
   }
 
   @Get('/analytics/:integration')
@@ -852,7 +1191,7 @@ export class PublicIntegrationsController {
       integration,
       date,
       false,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
   }
 
@@ -870,7 +1209,7 @@ export class PublicIntegrationsController {
       postId,
       +date,
       false,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
   }
 
@@ -886,10 +1225,10 @@ export class PublicIntegrationsController {
     const getIntegration = await this._integrationService.getIntegrationById(
       org.id,
       id,
-      getAllowedIntegrationIds(req as any)
+      getAllowedIntegrationIds(req)
     );
 
-    if (!getIntegration) {
+    if (!getIntegration || getIntegration.deletedAt) {
       throw new HttpException({ msg: 'Integration not found' }, 404);
     }
 
@@ -913,6 +1252,7 @@ export class PublicIntegrationsController {
       throw new HttpException({ msg: 'Tool not found' }, 404);
     }
 
+    let refreshed = false;
     while (true) {
       try {
         // @ts-ignore
@@ -926,32 +1266,28 @@ export class PublicIntegrationsController {
         return { output: result };
       } catch (err) {
         if (err instanceof RefreshToken) {
-          const data = await this._refreshIntegrationService.refresh(
-            getIntegration
-          );
-
-          if (!data) {
-            await this._integrationService.disconnectChannel(
-              org.id,
-              getIntegration
-            );
-            throw new HttpException(
-              { msg: 'Channel disconnected due to expired token' },
-              401
+          const data =
+            !refreshed &&
+            (await this._refreshIntegrationService.refresh(
+              getIntegration,
+              err.message
+            ));
+          if (!data || !data.accessToken) {
+            throw buildAuthHttpException(
+              'Channel access token expired. Please reconnect the channel.',
+              401,
+              id
             );
           }
 
-          const { accessToken } = data;
-
-          if (accessToken) {
-            getIntegration.token = accessToken;
-
-            if (integrationProvider.refreshWait) {
-              await timer(10000);
-            }
-
-            continue;
+          refreshed = true;
+          getIntegration.token = data.accessToken;
+          getIntegration.refreshToken =
+            data.refreshToken || getIntegration.refreshToken;
+          if (integrationProvider.refreshWait) {
+            await timer(10000);
           }
+          continue;
         }
         throw new HttpException({ msg: 'Unexpected error' }, 500);
       }

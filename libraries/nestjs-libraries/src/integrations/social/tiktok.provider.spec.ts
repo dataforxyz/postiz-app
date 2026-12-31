@@ -1,3 +1,5 @@
+import type { Integration } from '@prisma/client';
+import type { TikTokDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/tiktok.dto';
 import * as timerModule from '@gitroom/helpers/utils/timer';
 import {
   buildTikTokPostUrl,
@@ -259,7 +261,7 @@ describe('TiktokProvider OAuth scopes', () => {
     const provider = new TiktokProvider();
 
     expect(
-      (provider as any).tiktokLocalUploadPath(
+      (provider as any).localUploadPath(
         'https://postiz.example/uploads/2026/07/02/video.mp4'
       )
     ).toBe('/uploads/2026/07/02/video.mp4');
@@ -369,9 +371,9 @@ describe('TiktokProvider video ID parsing and follow-up resolution', () => {
 
     expect(parsed.status).toBe('PUBLISH_COMPLETE');
     expect(parsed.postIds).toEqual(['7482910384756192519']);
-    expect(
-      buildTikTokPostUrl('@creatorhandle', parsed.postIds[0], false)
-    ).toBe('https://www.tiktok.com/@creatorhandle/video/7482910384756192519');
+    expect(buildTikTokPostUrl('@creatorhandle', parsed.postIds[0], false)).toBe(
+      'https://www.tiktok.com/@creatorhandle/video/7482910384756192519'
+    );
   });
 
   it('handles quoted string IDs, multiple IDs, and empty/missing ID arrays safely', () => {
@@ -525,4 +527,185 @@ describe('TiktokProvider video ID parsing and follow-up resolution', () => {
     expect(metrics).toHaveLength(1);
     expect(metrics[0].label).toBe('Views');
   });
+});
+
+describe('TikTok pending uploads', () => {
+  const integration = { profile: '@creator' } as Integration;
+  const source = 'https://media.example/video.mp4';
+
+  beforeEach(() => {
+    jest
+      .spyOn(global, 'fetch')
+      .mockRejectedValue(new Error('Unexpected request'));
+    jest.spyOn(timerModule, 'timer').mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('submits a photo once and resolves the exact public ID after moderation', async () => {
+    const provider = new TiktokProvider();
+    const request = jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        jsonResponse({ data: { publish_id: 'p_pub_url~1' } })
+      )
+      .mockRejectedValueOnce(new Error('Temporary status failure'))
+      .mockResolvedValueOnce(
+        jsonResponse({ data: { status: 'PUBLISH_COMPLETE' } })
+      )
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicly_available_post_id":[7482910384756192519]}}'
+        )
+      );
+    const [queued] = await provider.postPending(
+      'user',
+      'token',
+      [
+        {
+          id: 'local',
+          message: 'Photo',
+          media: [{ type: 'image', path: 'https://media.example/photo.jpg' }],
+          settings: { content_posting_method: 'DIRECT_POST' } as TikTokDto,
+        },
+      ],
+      integration
+    );
+    expect(queued.status).toBe('pending');
+    expect(request).toHaveBeenCalledTimes(1);
+    await expect(
+      provider.checkPostStatus('token', queued.pendingData, integration)
+    ).resolves.toEqual({ status: 'pending', pendingData: queued.pendingData });
+    const moderation = await provider.checkPostStatus(
+      'token',
+      queued.pendingData,
+      integration
+    );
+    expect(moderation).toEqual({
+      status: 'completed',
+      postId: 'p_pub_url~1',
+      releaseURL: 'https://www.tiktok.com/@creator',
+      releaseLookup: { isPhoto: true },
+    });
+    await expect(
+      provider.resolveReleaseId('token', 'p_pub_url~1', integration, {}, '')
+    ).resolves.toEqual({
+      postId: '7482910384756192519',
+      releaseURL: 'https://www.tiktok.com/@creator/photo/7482910384756192519',
+    });
+    expect(
+      request.mock.calls.filter(([url]) => url.includes('/init/'))
+    ).toHaveLength(1);
+  });
+
+  it('resolves a draft using the publish ID in the TikTok inbox link', async () => {
+    const provider = new TiktokProvider();
+    const request = jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        jsonResponse({ data: { status: 'SEND_TO_USER_INBOX' } })
+      )
+      .mockResolvedValueOnce(
+        textResponse(
+          '{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7482910384756192519]}}'
+        )
+      );
+    const inbox = await provider.checkPostStatus(
+      'token',
+      { publishId: 'v_inbox_file~1' },
+      integration
+    );
+    if (inbox.status !== 'completed')
+      throw new Error('Expected inbox delivery');
+    expect(inbox.postId).toBe('missing');
+    expect(inbox.releaseLookup).toBeUndefined();
+    await expect(
+      provider.resolveReleaseId(
+        'token',
+        inbox.postId,
+        integration,
+        { privacy_level: 'SELF_ONLY' },
+        inbox.releaseURL
+      )
+    ).resolves.toEqual({
+      postId: '7482910384756192519',
+      releaseURL: 'https://www.tiktok.com/@creator/video/7482910384756192519',
+    });
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+      publish_id: 'v_inbox_file~1',
+    });
+  });
+
+  it('skips status reads for a direct private post after publishing', async () => {
+    const provider = new TiktokProvider();
+    await expect(
+      provider.resolveReleaseId(
+        'token',
+        'v_pub_file~1',
+        integration,
+        { privacy_level: 'SELF_ONLY' },
+        ''
+      )
+    ).resolves.toEqual({ unavailable: true });
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reopens the source for a failed upload without reinitializing the post', async () => {
+    const provider = new TiktokProvider();
+    const uploadUrl = 'https://upload.example/file';
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(
+        new Response('file', { headers: { 'content-length': '4' } })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(
+        new Response('file', {
+          status: 206,
+          headers: { 'content-range': 'bytes 0-3/4' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 201 }));
+    await (provider as any).uploadTikTokVideoBytes(
+      uploadUrl,
+      source,
+      4,
+      'video/mp4'
+    );
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      source,
+      uploadUrl,
+      source,
+      uploadUrl,
+    ]);
+    expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(request.mock.calls[2][1]?.headers).toMatchObject({
+      Range: 'bytes=0-3',
+    });
+    expect(request.mock.calls[3][1]?.headers).toMatchObject({
+      'Content-Range': 'bytes 0-3/4',
+    });
+  });
+
+  it.each([
+    [200, '4', ''],
+    [206, '2', 'bytes 0-1/4'],
+    [206, '3', 'bytes 1-2/4'],
+  ] as const)(
+    'rejects inconsistent media ranges (%i, %s, %s)',
+    async (status, size, range) => {
+      const provider = new TiktokProvider();
+      jest.mocked(global.fetch).mockResolvedValueOnce(
+        new Response('xx', {
+          status,
+          headers: { 'content-length': size, 'content-range': range },
+        })
+      );
+      await expect(
+        (provider as any).tiktokChunkStream(source, 1, 2, 4)
+      ).rejects.toThrow(/requested byte range/);
+    }
+  );
 });

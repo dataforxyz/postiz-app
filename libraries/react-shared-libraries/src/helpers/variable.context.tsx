@@ -21,18 +21,31 @@ interface VariableContextInterface {
   discordUrl: string;
   uploadDirectory: string;
   facebookPixel: string;
+  xPixel: string;
+  xPixelEvents: string;
+  linkedinPixel: string;
+  linkedinPixelEvents: string;
   telegramBotName: string;
   neynarClientId: string;
+  appleClientId: string;
   isSecured: boolean;
   disableImageCompression: boolean;
   disableXAnalytics: boolean;
   language: string;
   dub: boolean;
-  transloadit: string[];
+  dubDomain?: string;
+  plausibleEnabled?: boolean;
+  utmTracking?: boolean;
+  datafast?: boolean;
+  clippingEnabled?: boolean;
+  selfServiceAccountDeletion?: boolean;
+  mediaProcessing: boolean;
+  automations?: boolean;
   sentryDsn: string;
   extensionId: string;
   googleAdsId?: string;
   googleAdsTrialTracking?: string;
+  recaptchaSiteKey?: string;
 }
 const VariableContext = createContext({
   stripeClient: '',
@@ -57,14 +70,27 @@ const VariableContext = createContext({
   isSecured: false,
   telegramBotName: '',
   facebookPixel: '',
+  xPixel: '',
+  xPixelEvents: '',
+  linkedinPixel: '',
+  linkedinPixelEvents: '',
   neynarClientId: '',
+  appleClientId: '',
   disableImageCompression: false,
   disableXAnalytics: false,
   language: '',
   dub: false,
-  transloadit: [],
+  dubDomain: '',
+  plausibleEnabled: false,
+  utmTracking: false,
+  datafast: false,
+  clippingEnabled: false,
+  selfServiceAccountDeletion: false,
+  mediaProcessing: false,
+  automations: false,
   sentryDsn: '',
   extensionId: '',
+  recaptchaSiteKey: '',
 } as VariableContextInterface);
 export const VariableContextComponent: FC<
   VariableContextInterface & {

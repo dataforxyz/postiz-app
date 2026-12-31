@@ -8,7 +8,7 @@
  * @see https://www.rfc-editor.org/rfc/rfc9728.html
  */
 
-import type * as http from 'node:http';
+import type { McpContext } from './async.storage';
 
 /**
  * Configuration for OAuth-protected MCP server.
@@ -27,6 +27,9 @@ export interface MCPServerOAuthConfig {
  */
 export interface TokenValidationResult {
   valid: boolean;
+  // Keep the authenticated organization, permissions and role together until
+  // dispatch. No need to resolve the same credential a second time.
+  context?: McpContext;
   error?: string;
   errorDescription?: string;
   scopes?: string[];
@@ -90,6 +93,36 @@ export function generateProtectedResourceMetadata(config: MCPServerOAuthConfig):
       resource_documentation: config.resourceDocumentation,
     }),
   };
+}
+
+// RFC 6749 §2.3.1 client_secret_basic: "Basic base64(urlencode(id):urlencode(secret))"
+export function extractBasicCredentials(
+  authHeader: string | null | undefined,
+): { clientId: string; clientSecret: string } | undefined {
+  if (!authHeader) return undefined;
+
+  const prefix = 'basic ';
+  if (authHeader.length <= prefix.length) return undefined;
+  if (authHeader.slice(0, prefix.length).toLowerCase() !== prefix) return undefined;
+
+  let decoded: string;
+  try {
+    decoded = Buffer.from(authHeader.slice(prefix.length).trim(), 'base64').toString('utf8');
+  } catch {
+    return undefined;
+  }
+
+  const separator = decoded.indexOf(':');
+  if (separator <= 0) return undefined;
+
+  try {
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, separator)),
+      clientSecret: decodeURIComponent(decoded.slice(separator + 1)),
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function extractBearerToken(authHeader: string | null | undefined): string | undefined {

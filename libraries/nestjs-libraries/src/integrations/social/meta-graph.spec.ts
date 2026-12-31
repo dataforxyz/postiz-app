@@ -11,6 +11,7 @@ const originalEnv = process.env;
 beforeEach(() => {
   process.env = {
     ...originalEnv,
+    AUTOMATIONS_VERIFY_TOKEN: '',
     FACEBOOK_APP_ID: 'test-app',
     FACEBOOK_APP_SECRET: 'test-secret',
     FRONTEND_URL: 'https://postiz.example',
@@ -32,7 +33,7 @@ function paths(calls: unknown[][]) {
   });
 }
 
-const graph = 'https://graph.facebook.com/v24.0';
+const graph = 'https://graph.facebook.com/v25.0';
 
 describe.each([
   {
@@ -61,13 +62,13 @@ describe.each([
     ],
   },
 ])('$channel Facebook Login', ({ Provider, channel, scopes }) => {
-  it('keeps the dialog, both exchanges and account lookup on v24.0', async () => {
+  it('keeps the dialog, both exchanges and account lookup on v25.0', async () => {
     const provider = new Provider();
     const callback = 'https://postiz.example/integrations/social/' + channel;
     const { url, state } = await provider.generateAuthUrl();
     const login = new URL(url);
     expect(login.origin + login.pathname).toBe(
-      'https://www.facebook.com/v24.0/dialog/oauth'
+      'https://www.facebook.com/v25.0/dialog/oauth'
     );
     expect(login.searchParams.get('client_id')).toBe('test-app');
     expect(login.searchParams.get('redirect_uri')).toBe(callback);
@@ -107,13 +108,13 @@ describe.each([
     ).toBe(callback);
   });
 
-  it('reads account insights via v24.0', async () => {
+  it('reads account insights via v25.0', async () => {
     const request = jest
       .mocked(global.fetch)
       .mockImplementation(async () => Response.json({ data: [] }));
     await new Provider().analytics('account', 'test', 1);
     expect(paths(request.mock.calls)).toEqual(
-      Array(channel === 'facebook' ? 1 : 2).fill(graph + '/account/insights')
+      Array(channel === 'facebook' ? 1 : 6).fill(graph + '/account/insights')
     );
   });
 
@@ -137,6 +138,63 @@ describe.each([
 describe('Instagram account selection', () => {
   const pageId = '9912345678901234567';
   const id = '17841234567890123';
+
+  function mockManagedAccount(page: Record<string, unknown>) {
+    return jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: '123' }] }))
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ id: pageId, instagram_business_account: { id } }],
+        })
+      )
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(Response.json({ name: 'Reviewer' }))
+      .mockResolvedValueOnce(Response.json(page));
+  }
+
+  it.each([{}, { access_token: ' ' }, { error: { code: 200 } }])(
+    'rejects reconnect before fetching the profile without a Page token (%j)',
+    async (page) => {
+      const request = mockManagedAccount(page);
+      await expect(
+        new InstagramProvider().reConnect('user', id, 'new-token')
+      ).rejects.toThrow(/no permission/);
+      expect(paths(request.mock.calls)).toEqual([
+        graph + '/me/accounts',
+        graph + '/me/businesses',
+        graph + '/123/owned_pages',
+        graph + '/123/client_pages',
+        graph + '/' + id,
+        graph + '/' + pageId,
+      ]);
+    }
+  );
+
+  it('uses the new Page token on reconnect after a successful lookup', async () => {
+    mockManagedAccount({
+      access_token: 'new-page-token',
+    }).mockResolvedValueOnce(
+      Response.json({ id, name: 'Reviewer', username: 'reviewer' })
+    );
+    await expect(
+      new InstagramProvider().reConnect('user', id, 'new-token')
+    ).resolves.toMatchObject({
+      id,
+      accessToken: 'new-page-token___new-token',
+      username: 'reviewer',
+    });
+  });
+
+  it('rejects reconnect when Meta returns another account', async () => {
+    mockManagedAccount({ access_token: 'page-token' }).mockResolvedValueOnce(
+      Response.json({ id: '123' })
+    );
+    await expect(
+      new InstagramProvider().reConnect('user', id, 'new-token')
+    ).rejects.toThrow(/confirm the Instagram account/);
+  });
 
   it.each([
     { pageId: '', id },
@@ -200,7 +258,7 @@ describe('Instagram account selection', () => {
   });
 });
 
-it('publishes Facebook feed posts and follow-up comments on v24.0', async () => {
+it('publishes Facebook feed posts and follow-up comments on v25.0', async () => {
   const provider = new FacebookProvider();
   const request = jest
     .spyOn(provider, 'fetch')
@@ -209,7 +267,7 @@ it('publishes Facebook feed posts and follow-up comments on v24.0', async () => 
     )
     .mockResolvedValueOnce(Response.json({ id: 'reply' }));
   const posts = [{ id: 'local', message: 'Hello', settings: {} }];
-  await provider.post('page', 'test', posts);
+  await provider.post('page', 'test', posts, {} as Integration);
   await provider.comment(
     'page',
     'item',
@@ -249,9 +307,9 @@ it.each([
           settings: { post_type: 'post', collaborators: [] },
         },
       ],
-      {} as Integration
+      { internalId: 'account' } as Integration
     );
-    const base = 'https://' + host + '/v24.0';
+    const base = 'https://' + host + '/v25.0';
     expect(paths(request.mock.calls)).toEqual([
       base + '/account/media',
       base + '/container',
@@ -261,7 +319,7 @@ it.each([
   }
 );
 
-it('keeps standalone refresh unversioned and uses v24.0 for the Instagram profile', async () => {
+it('keeps standalone refresh unversioned and uses v25.0 for the Instagram profile', async () => {
   const request = jest
     .mocked(global.fetch)
     .mockResolvedValueOnce(Response.json({ access_token: 'renewed' }))
@@ -269,6 +327,60 @@ it('keeps standalone refresh unversioned and uses v24.0 for the Instagram profil
   await new InstagramStandaloneProvider().refreshToken('test');
   expect(paths(request.mock.calls)).toEqual([
     'https://graph.instagram.com/refresh_access_token',
-    'https://graph.instagram.com/v24.0/me',
+    'https://graph.instagram.com/v25.0/me',
+  ]);
+});
+
+it('keeps Page tokens out of the Facebook account picker', async () => {
+  jest
+    .mocked(global.fetch)
+    .mockResolvedValueOnce(
+      Response.json({
+        data: [
+          { id: '1', name: 'Granted', access_token: 'page-token' },
+          { id: '2', name: 'Ungranted' },
+        ],
+      })
+    )
+    .mockResolvedValueOnce(Response.json({ data: [] }));
+  const pages = await new FacebookProvider().pages('test');
+  expect(pages).toEqual([
+    { id: '1', name: 'Granted' },
+    { id: '2', name: 'Ungranted', disabledReason: 'not_granted' },
+  ]);
+});
+
+it('treats a checkpoint separately from an expired Instagram token', () => {
+  const instagram = new InstagramProvider();
+  const error = (error_subcode: number) =>
+    JSON.stringify({ error: { code: 190, error_subcode } });
+  expect(instagram.handleErrors(error(459), 400)?.type).toBe('disconnect');
+  expect(instagram.handleErrors(error(463), 400)?.type).toBe('refresh-token');
+  expect(
+    instagram.handleErrors('Error validating access token', 400)?.type
+  ).toBe('refresh-token');
+});
+
+it('retains Instagram metrics when optional breakdowns are unavailable', async () => {
+  jest
+    .mocked(global.fetch)
+    .mockResolvedValueOnce(Response.json({ media_product_type: 'FEED' }))
+    .mockResolvedValueOnce(
+      Response.json({ data: [{ name: 'likes', values: [{ value: 3 }] }] })
+    )
+    .mockImplementation(async () =>
+      Response.json({ error: { code: 100 } }, { status: 400 })
+    );
+  const insights = await new InstagramProvider().postAnalytics(
+    'account',
+    'test',
+    'media',
+    1
+  );
+  expect(insights).toEqual([
+    expect.objectContaining({
+      label: 'Likes',
+      data: [expect.objectContaining({ total: '3' })],
+    }),
   ]);
 });

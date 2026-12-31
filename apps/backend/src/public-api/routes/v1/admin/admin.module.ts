@@ -4,7 +4,7 @@ import { InstanceAdminAuthMiddleware } from '@gitroom/backend/services/auth/inst
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 
 /**
- * Mounts /public/v1/admin/* behind an INSTANCE_ADMIN_KEY bearer check.
+ * Mounts /admin/* behind an INSTANCE_ADMIN_KEY bearer check.
  *
  * Keep this module dependency-light — the goal is that operator tooling
  * can call these routes from the outside world with a single shared

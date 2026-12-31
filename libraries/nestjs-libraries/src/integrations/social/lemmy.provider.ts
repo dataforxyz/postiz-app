@@ -1,11 +1,14 @@
 import {
+  AnalyticsData,
   AuthTokenDetails,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import {
+  BadBody,
+  RefreshToken,
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -28,6 +31,65 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
     return 10000;
   }
   dto = LemmySettingsDto;
+
+  override handleErrors(
+    body: string,
+    status: number
+  ):
+    | { type: 'refresh-token' | 'bad-body' | 'retry'; value: string }
+    | undefined {
+    if (body.includes('rate_limit_error')) {
+      return {
+        type: 'retry',
+        value: 'Lemmy rate limit reached, please try again later',
+      };
+    }
+
+    if (body.includes('not_logged_in') || body.includes('incorrect_login')) {
+      return {
+        type: 'refresh-token',
+        value: 'Lemmy session is no longer valid, please reconnect the channel',
+      };
+    }
+
+    if (body.includes('site_ban') || body.includes('"error":"banned"')) {
+      return {
+        type: 'bad-body',
+        value: 'This account is banned on the Lemmy instance',
+      };
+    }
+
+    if (body.includes('couldnt_find_community')) {
+      return {
+        type: 'bad-body',
+        value:
+          'The selected Lemmy community no longer exists, please pick another one',
+      };
+    }
+
+    if (body.includes('blocked_url')) {
+      return {
+        type: 'bad-body',
+        value: 'The Lemmy instance blocks the URL in this post',
+      };
+    }
+
+    if (body.includes('"error":"deleted"')) {
+      return {
+        type: 'bad-body',
+        value: 'The selected Lemmy community or post was deleted',
+      };
+    }
+
+    if (body.includes('"error":"locked"')) {
+      return {
+        type: 'bad-body',
+        value: 'This Lemmy post is locked, comments cannot be added',
+      };
+    }
+
+    return undefined;
+  }
 
   override async checkValidity(
     items: Array<ValidityMedia[]>
@@ -82,10 +144,10 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
   }
 
   async generateAuthUrl() {
-    const state = makeId(6);
+    const state = makeSecureId(6);
     return {
       url: state,
-      codeVerifier: makeId(10),
+      codeVerifier: makeSecureId(10),
       state,
     };
   }
@@ -150,20 +212,46 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
       AuthService.fixedDecryption(integration.customInstanceDetails!)
     );
 
-    const { jwt } = await (
-      await fetch(body.service + '/api/v3/user/login', {
-        // @ts-ignore - undici-only option; blocks SSRF to internal IPs
-        dispatcher: getSsrfSafeDispatcher(),
-        body: JSON.stringify({
-          username_or_email: body.identifier,
-          password: body.password,
-        }),
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      })
-    ).json();
+    const options = {
+      // @ts-ignore - undici-only option; blocks SSRF to internal IPs
+      dispatcher: getSsrfSafeDispatcher(),
+      body: JSON.stringify({
+        username_or_email: body.identifier,
+        password: body.password,
+      }),
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+    };
+
+    let login: Response;
+    try {
+      login = await this.fetch(body.service + '/api/v3/user/login', options);
+    } catch (err) {
+      // The request body holds the stored password, so the failure is rebuilt
+      // without it before it reaches the Temporal history and the Errors table.
+      const json = (err as any).details?.[0]?.json || '{}';
+      if (err instanceof BadBody) {
+        throw new BadBody(
+          this.identifier,
+          json,
+          {} as BodyInit,
+          err.message || 'Unknown Error'
+        );
+      }
+      if (err instanceof RefreshToken) {
+        throw new RefreshToken(
+          this.identifier,
+          json,
+          {} as BodyInit,
+          err.message || 'Unknown Error'
+        );
+      }
+      throw err;
+    }
+
+    const { jwt } = await login.json();
 
     return { jwt, service: body.service };
   }
@@ -180,18 +268,8 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
     const valueArray: PostResponse[] = [];
 
     for (const lemmy of firstPost.settings.subreddit) {
-      console.log({
-        community_id: +lemmy.value.id,
-        name: lemmy.value.title,
-        body: firstPost.message,
-        ...(lemmy.value.url ? { url: lemmy.value.url } : {}),
-        ...(firstPost.media?.length
-          ? { custom_thumbnail: firstPost.media[0].path }
-          : {}),
-        nsfw: false,
-      });
       const { post_view } = await (
-        await fetch(service + '/api/v3/post', {
+        await this.fetch(service + '/api/v3/post', {
           // @ts-ignore - undici-only option; blocks SSRF to internal IPs
           dispatcher: getSsrfSafeDispatcher(),
           body: JSON.stringify({
@@ -254,7 +332,7 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
 
     for (const singlePostId of postIds) {
       const { comment_view } = await (
-        await fetch(service + '/api/v3/comment', {
+        await this.fetch(service + '/api/v3/comment', {
           // @ts-ignore - undici-only option; blocks SSRF to internal IPs
           dispatcher: getSsrfSafeDispatcher(),
           body: JSON.stringify({
@@ -287,6 +365,108 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
     ];
   }
 
+  async postAnalytics(
+    integrationId: string,
+    accessToken: string,
+    postId: string,
+    fromDate: number,
+    integration?: Integration
+  ): Promise<AnalyticsData[]> {
+    const today = dayjs().format('YYYY-MM-DD');
+
+    if (!integration?.customInstanceDetails) {
+      return [];
+    }
+
+    try {
+      // No new login here (Lemmy rate limits it): the stored jwt is enough,
+      // and Lemmy reads a post anonymously when the jwt is no longer valid
+      const { service } = JSON.parse(
+        AuthService.fixedDecryption(integration.customInstanceDetails)
+      );
+
+      if (!service) {
+        return [];
+      }
+
+      const totals = { score: 0, upvotes: 0, downvotes: 0, comments: 0 };
+      let found = 0;
+
+      // postId can be comma-separated if posted to multiple communities
+      const postIds = postId
+        .split(',')
+        .map((p) => p.trim())
+        .filter((p) => /^\d+$/.test(p));
+
+      for (const singlePostId of postIds) {
+        // A post removed from one community must not hide the others
+        try {
+          const { post_view } = await (
+            await this.fetch(`${service}/api/v3/post?id=${singlePostId}`, {
+              // @ts-ignore - undici-only option; blocks SSRF to internal IPs
+              dispatcher: getSsrfSafeDispatcher(),
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+              },
+            })
+          ).json();
+
+          if (!post_view?.counts) {
+            continue;
+          }
+
+          totals.score += Number(post_view.counts.score) || 0;
+          totals.upvotes += Number(post_view.counts.upvotes) || 0;
+          totals.downvotes += Number(post_view.counts.downvotes) || 0;
+          totals.comments += Number(post_view.counts.comments) || 0;
+          found++;
+        } catch (err: any) {
+          // No RefreshToken rethrow: refreshToken() cannot renew a Lemmy
+          // session (post() logs in again every time), so a refresh would
+          // only flag a working channel
+          console.error(
+            'Error fetching Lemmy post analytics:',
+            err?.cause?.code || err?.message || err
+          );
+        }
+      }
+
+      if (!found) {
+        return [];
+      }
+
+      return [
+        {
+          label: 'Score',
+          percentageChange: 0,
+          data: [{ total: String(totals.score), date: today }],
+        },
+        {
+          label: 'Upvotes',
+          percentageChange: 0,
+          data: [{ total: String(totals.upvotes), date: today }],
+        },
+        {
+          label: 'Downvotes',
+          percentageChange: 0,
+          data: [{ total: String(totals.downvotes), date: today }],
+        },
+        {
+          label: 'Comments',
+          percentageChange: 0,
+          data: [{ total: String(totals.comments), date: today }],
+        },
+      ];
+    } catch (err: any) {
+      // Missing or unreadable instance details
+      console.error(
+        'Error reading the Lemmy instance for post analytics:',
+        err?.message || err
+      );
+      return [];
+    }
+  }
+
   @Tool({
     description: 'Search for Lemmy communities by keyword',
     dataSchema: [
@@ -296,6 +476,12 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
         description: 'Keyword to search for',
       },
     ],
+    mcp: {
+      title: 'Search Communities',
+      name: 'communitiesSearch',
+      description:
+        'Search by keyword the Lemmy communities a post can be published to',
+    },
   })
   async subreddits(
     accessToken: string,
@@ -306,7 +492,7 @@ export class LemmyProvider extends SocialAbstract implements SocialProvider {
     const { jwt, service } = await this.getJwtAndService(integration);
 
     const { communities } = await (
-      await fetch(
+      await this.fetch(
         service + `/api/v3/search?type_=Communities&sort=Active&q=${data.word}`,
         {
           // @ts-ignore - undici-only option; blocks SSRF to internal IPs

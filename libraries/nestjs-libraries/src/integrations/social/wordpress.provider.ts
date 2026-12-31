@@ -4,21 +4,29 @@ import {
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
-import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  BadBody,
+  SocialAbstract,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import dayjs from 'dayjs';
 import { Integration } from '@prisma/client';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import { WordpressDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/wordpress.dto';
 import slugify from 'slugify';
+import { isPlainObject } from 'lodash';
 // import FormData from 'form-data';
-import axios from 'axios';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
+import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { isSafePublicHttpsUrl } from '@gitroom/nestjs-libraries/dtos/webhooks/webhook.url.validator';
 import { readFileSync } from 'fs';
-import { join, normalize } from 'node:path';
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
 
+const WORDPRESS_USER_AGENT = 'Postiz/1.0 (+https://postiz.com)';
+
+@Rules(
+  'WordPress publishes the content as an article: pictures go inside the content as <img src="..."> where they should appear, the src must be a picture from the media library (upload it with uploadFromUrlTool first), attachments are not published, the cover picture is the main_image setting'
+)
 export class WordpressProvider
   extends SocialAbstract
   implements SocialProvider
@@ -28,17 +36,21 @@ export class WordpressProvider
   isBetweenSteps = false;
   editor = 'html' as const;
   scopes = [] as string[];
-  override maxConcurrentJob = 5; // WordPress self-hosted typically has generous limits
+  override maxConcurrentJob = 8; // WordPress sites are the customer's own servers
   dto = WordpressDto;
   maxLength() {
     return 100000;
   }
 
+  inlineImages() {
+    return true;
+  }
+
   async generateAuthUrl() {
-    const state = makeId(6);
+    const state = makeSecureId(6);
     return {
       url: state,
-      codeVerifier: makeId(10),
+      codeVerifier: makeSecureId(10),
       state,
     };
   }
@@ -90,14 +102,6 @@ export class WordpressProvider
         hint: 'Application password, create in User->Profile',
       },
     ];
-  }
-
-  private trimTrailingSlashes(value: string) {
-    let end = value.length;
-    while (end > 0 && value[end - 1] === '/') {
-      end -= 1;
-    }
-    return value.slice(0, end);
   }
 
   private normalizeDomain(rawDomain: string) {
@@ -184,6 +188,7 @@ export class WordpressProvider
       response = await fetch(this.wordpressUrl(domain, '/wp-json/wp/v2/users/me'), {
         headers: {
           Authorization: `Basic ${auth}`,
+          'User-Agent': WORDPRESS_USER_AGENT,
         },
         // @ts-ignore - undici-only option; blocks SSRF to internal IPs
         dispatcher: getSsrfSafeDispatcher(),
@@ -295,40 +300,13 @@ export class WordpressProvider
     const response = await fetch(this.wordpressUrl(domain, path), {
       headers: {
         Authorization: `Basic ${auth}`,
+        'User-Agent': WORDPRESS_USER_AGENT,
       },
       // @ts-ignore - undici-only option; blocks SSRF to internal IPs
       dispatcher: getSsrfSafeDispatcher(),
     });
 
     return response.json();
-  }
-
-  private localUploadPath(fileUrl: string) {
-    const frontendUrl = process.env.FRONTEND_URL
-      ? this.trimTrailingSlashes(process.env.FRONTEND_URL)
-      : undefined;
-    const uploadDirectory = process.env.UPLOAD_DIRECTORY;
-    if (!frontendUrl || !uploadDirectory) {
-      return null;
-    }
-
-    const localUploadsUrl = `${frontendUrl}/uploads/`;
-    if (!fileUrl.startsWith(localUploadsUrl)) {
-      return null;
-    }
-
-    const uploadPrefix = '/uploads/';
-    const pathname = decodeURIComponent(new URL(fileUrl).pathname);
-    const publicPath = pathname.startsWith(uploadPrefix)
-      ? pathname.slice(uploadPrefix.length)
-      : pathname;
-    const uploadRoot = normalize(uploadDirectory);
-    const resolvedPath = normalize(join(uploadRoot, publicPath));
-    const uploadRootWithSlash = uploadRoot.endsWith('/')
-      ? uploadRoot
-      : `${uploadRoot}/`;
-
-    return resolvedPath.startsWith(uploadRootWithSlash) ? resolvedPath : null;
   }
 
   private async mediaBlob(fileUrl: string) {
@@ -352,12 +330,20 @@ export class WordpressProvider
   @Tool({
     description: 'Get list of post types',
     dataSchema: [],
+    mcp: {
+      title: 'List Post Types',
+      name: 'postTypesList',
+      description: 'List the types of content the WordPress site can publish',
+    },
   })
   async postTypes(token: string) {
     const postTypes = await this.wpGet(token, '/wp-json/wp/v2/types');
 
-    return Object.entries<any>(postTypes).reduce((all, [key, value]) => {
+    return Object.entries<any>(
+      isPlainObject(postTypes) ? postTypes : {}
+    ).reduce((all, [key, value]) => {
       if (
+        !isPlainObject(value) ||
         key.indexOf('wp_') > -1 ||
         key.indexOf('nav_') > -1 ||
         key === 'attachment'
@@ -377,6 +363,10 @@ export class WordpressProvider
   @Tool({
     description: 'Get list of categories',
     dataSchema: [],
+    mcp: {
+      title: 'List Categories',
+      description: 'List the categories of the WordPress site a post can have',
+    },
   })
   async categoriesList(token: string) {
     const categories = await this.wpGet(
@@ -395,6 +385,10 @@ export class WordpressProvider
   @Tool({
     description: 'Get list of tags',
     dataSchema: [],
+    mcp: {
+      title: 'List Tags',
+      description: 'List the tags of the WordPress site a post can have',
+    },
   })
   async tagsList(token: string) {
     const tags = await this.wpGet(token, '/wp-json/wp/v2/tags?per_page=100');
@@ -425,6 +419,20 @@ export class WordpressProvider
       throw new Error('Invalid WordPress domain');
     }
 
+    const type = postDetails?.[0]?.settings?.type;
+    const siteTypes = await this.postTypes(accessToken);
+    if (
+      !type ||
+      !siteTypes.some((siteType: { id: string }) => siteType.id === type)
+    ) {
+      throw new BadBody(
+        this.identifier,
+        JSON.stringify({ type }),
+        '{}',
+        'The selected post type is not available on the connected WordPress site'
+      );
+    }
+
     let mediaId = '';
     if (postDetails?.[0]?.settings?.main_image?.path) {
       console.log(
@@ -445,6 +453,7 @@ export class WordpressProvider
               .split('/')
               .pop()}"`,
             'Content-Type': blob.type,
+            'User-Agent': WORDPRESS_USER_AGENT,
           },
           body: blob,
         })
@@ -461,32 +470,27 @@ export class WordpressProvider
       .filter((tag) => !isNaN(tag));
 
     const submit = await (
-      await this.fetch(
-        this.wordpressUrl(
-          domain,
-          `/wp-json/wp/v2/${postDetails?.[0]?.settings?.type}`
-        ),
-        {
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/json',
-          },
-          method: 'POST',
-          body: JSON.stringify({
-            title: postDetails?.[0]?.settings?.title,
-            content: postDetails?.[0]?.message,
-            slug: slugify(postDetails?.[0]?.settings?.title, {
-              lower: true,
-              strict: true,
-              trim: true,
-            }),
-            status: postDetails?.[0]?.settings?.status || 'publish',
-            ...(categories.length ? { categories } : {}),
-            ...(tags.length ? { tags } : {}),
-            ...(mediaId ? { featured_media: mediaId } : {}),
+      await this.fetch(this.wordpressUrl(domain, `/wp-json/wp/v2/${type}`), {
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/json',
+          'User-Agent': WORDPRESS_USER_AGENT,
+        },
+        method: 'POST',
+        body: JSON.stringify({
+          title: postDetails?.[0]?.settings?.title,
+          content: postDetails?.[0]?.message,
+          slug: slugify(postDetails?.[0]?.settings?.title, {
+            lower: true,
+            strict: true,
+            trim: true,
           }),
-        }
-      )
+          status: postDetails?.[0]?.settings?.status || 'publish',
+          ...(categories.length ? { categories } : {}),
+          ...(tags.length ? { tags } : {}),
+          ...(mediaId ? { featured_media: mediaId } : {}),
+        }),
+      })
     ).json();
 
     return [

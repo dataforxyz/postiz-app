@@ -59,10 +59,10 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runnertags }}
     steps:
-      - name: Checkout target ref
+      - name: Check out the resolved image commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.source_ref || github.sha }}
+          ref: ${{ needs.publish-image-common.outputs.full_sha }}
           fetch-depth: 0
 
       - name: Set up Docker Buildx

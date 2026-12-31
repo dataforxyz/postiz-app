@@ -126,8 +126,9 @@ export function isBlockedIPv6(ip: string): boolean {
     return true;
   }
 
-  // IPv4-mapped IPv6 has the first 80 bits zero and the next 16 bits set.
-  if (value >> BigInt(32) === BigInt(0xffff)) {
+  // Check the embedded IPv4 address in both mapped and translated (SIIT) form.
+  const prefix = value >> BigInt(32);
+  if (prefix === BigInt(0xffff) || prefix === BigInt(0xffff0000)) {
     const ipv4 = Number(value & BigInt(0xffffffff)) >>> 0;
     return BLOCKED_IPV4_RANGES.some(([network, prefix]) =>
       isInIpv4Cidr(ipv4, network, prefix)
@@ -269,6 +270,29 @@ export function redactWebhookDestination(value: string): string {
   }
 }
 
+// The addresses this Postiz answers on. Exact hosts (with their port) and not
+// the whole domain: self-hosters run n8n and the like next to Postiz.
+export function isOwnUrl(value: unknown): boolean {
+  const host = (url?: unknown) => {
+    try {
+      const parsed = new URL(String(url));
+      return `${parsed.hostname.replace(/\.$/, '')}:${parsed.port}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const target = host(value);
+  return (
+    !!target &&
+    [
+      process.env.FRONTEND_URL,
+      process.env.NEXT_PUBLIC_BACKEND_URL,
+      process.env.MCP_URL,
+    ].some((url) => host(url) === target)
+  );
+}
+
 @ValidatorConstraint({ name: 'IsSafeWebhookUrl', async: true })
 export class IsSafeWebhookUrlConstraint
   implements ValidatorConstraintInterface
@@ -289,6 +313,28 @@ export function IsSafeWebhookUrl(validationOptions?: ValidationOptions) {
       propertyName,
       options: validationOptions,
       validator: IsSafeWebhookUrlConstraint,
+    });
+  };
+}
+
+@ValidatorConstraint({ name: 'IsNotOwnUrl' })
+export class IsNotOwnUrlConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown, _args: ValidationArguments): boolean {
+    return !isOwnUrl(value);
+  }
+
+  defaultMessage(_args: ValidationArguments): string {
+    return 'URL cannot be an address of Postiz itself';
+  }
+}
+
+export function IsNotOwnUrl(validationOptions?: ValidationOptions) {
+  return function (object: object, propertyName: string) {
+    registerDecorator({
+      target: object.constructor,
+      propertyName,
+      options: validationOptions,
+      validator: IsNotOwnUrlConstraint,
     });
   };
 }

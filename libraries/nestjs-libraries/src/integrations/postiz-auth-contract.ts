@@ -47,7 +47,6 @@ const AUTH_MARKERS = [
   'session has been invalidated',
   'refresh_token',
   '"type":"refresh_token"',
-  'oauthexception',
   're-authorize',
   'reauthorize',
   'login expired',
@@ -76,7 +75,14 @@ function flattenMessage(raw: string): string {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
       parts.push(JSON.stringify(parsed));
-      for (const key of ['cause', 'failure', 'message', 'error', 'detail', 'errors']) {
+      for (const key of [
+        'cause',
+        'failure',
+        'message',
+        'error',
+        'detail',
+        'errors',
+      ]) {
         const val = (parsed as Record<string, unknown>)[key];
         if (typeof val === 'string') {
           parts.push(val);
@@ -96,10 +102,23 @@ export function isPlatformOAuthMessage(message: string): boolean {
     return false;
   }
   const blob = flattenMessage(message);
-  if (AUTH_MARKERS.some((m) => blob.includes(m))) {
+  if (
+    AUTH_MARKERS.some((m) => blob.includes(m)) ||
+    CODE_PATTERNS.some(({ re }) => re.test(message))
+  ) {
     return true;
   }
-  return CODE_PATTERNS.some(({ re }) => re.test(message));
+  // Meta also uses OAuthException for invalid parameters/media (Graph code
+  // 100). A Temporal bad_body may embed the Graph JSON as an escaped string.
+  // Keep explicit authentication signals above and the legacy bare marker.
+  if (!blob.includes('oauthexception')) {
+    return false;
+  }
+  const graph = blob.replace(/\\"/g, '"');
+  return (
+    !/\b(?:error_)?code\b["']?[\s:=]+["']?100\b/.test(graph) ||
+    /\b(?:error_)?code\b["']?[\s:=]+["']?190\b/.test(graph)
+  );
 }
 
 export function detectAuthErrorCode(message: string): string {
@@ -178,13 +197,11 @@ export function enrichHttpExceptionBody(
     typeof body === 'string'
       ? { msg: body, message: body }
       : body && typeof body === 'object'
-        ? { ...(body as Record<string, unknown>) }
-        : { msg: 'Error' };
+      ? { ...(body as Record<string, unknown>) }
+      : { msg: 'Error' };
 
   const message =
-    String(
-      base.message ?? base.msg ?? base.error ?? 'Error'
-    ) || 'Error';
+    String(base.message ?? base.msg ?? base.error ?? 'Error') || 'Error';
 
   const structured =
     (base.error_class && base.error_code
@@ -216,7 +233,11 @@ export function buildAuthHttpException(
   httpStatus: number,
   integrationId?: string
 ): HttpException {
-  const body = enrichHttpExceptionBody({ msg: message, message }, httpStatus, integrationId);
+  const body = enrichHttpExceptionBody(
+    { msg: message, message },
+    httpStatus,
+    integrationId
+  );
   return new HttpException(body, httpStatus);
 }
 
@@ -258,6 +279,13 @@ type IntegrationHealthInput = {
 
 const NON_EXPIRING_PAGE_TOKEN_PROVIDERS = new Set(['facebook', 'instagram']);
 
+export function isNonExpiringPageToken(
+  provider: string,
+  inBetweenSteps: boolean
+) {
+  return !inBetweenSteps && NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider);
+}
+
 export function buildIntegrationAuthHealth(
   integration: IntegrationHealthInput
 ): IntegrationAuthHealth {
@@ -266,10 +294,8 @@ export function buildIntegrationAuthHealth(
   const missingToken = !integration.token?.trim();
   const refreshFailed = !!integration.refreshNeeded;
   const midConnect = !!integration.inBetweenSteps;
-  const isNonExpiringPageToken =
-    NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider) && !midConnect;
   const tokenExpiresAt =
-    !isNonExpiringPageToken && integration.tokenExpiration
+    !isNonExpiringPageToken(provider, midConnect) && integration.tokenExpiration
       ? new Date(integration.tokenExpiration)
       : null;
   const updatedAt = integration.updatedAt

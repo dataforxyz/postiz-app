@@ -20,6 +20,7 @@ jest.mock('@gitroom/nestjs-libraries/upload/custom.upload.validation', () => ({
       return value;
     }
   },
+  getMaxSize: jest.fn(() => 1024),
 }));
 
 jest.mock('@gitroom/nestjs-libraries/integrations/integration.manager', () => ({
@@ -36,31 +37,44 @@ jest.mock('@gitroom/helpers/utils/sanitize.post.content', () => ({
 }));
 
 jest.mock('file-type', () => ({
-  fromBuffer: jest.fn(),
+  fileTypeFromBuffer: jest.fn(),
+  fileTypeStream: jest.fn(),
 }));
 
 import { PublicIntegrationsController } from './public.integrations.controller';
+import { socialIntegrationList } from '@gitroom/nestjs-libraries/integrations/integration.manager';
+import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { PostValidationException } from '@gitroom/backend/api/routes/posts.validation.exception';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
+import { Reflector } from '@nestjs/core';
+import { ScopeGuard } from '@gitroom/backend/services/auth/permissions/scope.guard';
 
 describe('PublicIntegrationsController', () => {
   const integrationService = {
     getInternalIntegrationsList: jest.fn(),
     getIntegrationHealthList: jest.fn(),
     getIntegrationById: jest.fn(),
+    createConnectLink: jest.fn(),
   };
   const postsService = {
     mapTypeToPost: jest.fn(),
     validatePosts: jest.fn(),
     createPost: jest.fn(),
     changePostStatus: jest.fn(),
+    getPostsPage: jest.fn(),
+    updatePostSettings: jest.fn(),
+    updatePostAttachments: jest.fn(),
+    updatePostDate: jest.fn(),
     getInternalPostsByIds: jest.fn(),
     getInternalPostsByIntegrationWindow: jest.fn(),
   };
-  const mediaService = {};
+  const mediaService = { saveFile: jest.fn() };
   const notificationService = {};
-  const integrationManager = {};
-  const refreshIntegrationService = {};
+  const integrationManager = {
+    getMigrationTarget: jest.fn(),
+    getAllTools: jest.fn(),
+  };
+  const refreshIntegrationService = { refresh: jest.fn() };
 
   let controller: PublicIntegrationsController;
 
@@ -73,8 +87,63 @@ describe('PublicIntegrationsController', () => {
       mediaService as any,
       notificationService as any,
       integrationManager as any,
-      refreshIntegrationService as any
+      refreshIntegrationService as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any
     );
+  });
+
+  it('retries a provider tool once with rotated credentials and identifies channel failure', async () => {
+    const attempted: string[][] = [];
+    const lookup = jest.fn(async (token, _data, _id, row) => {
+      attempted.push([token, row.refreshToken]);
+      throw new RefreshToken('test', '{}', '', 'Expired');
+    });
+    socialIntegrationList.push({ identifier: 'test', lookup } as any);
+    try {
+      integrationService.getIntegrationById.mockResolvedValueOnce({
+        id: 'row',
+        providerIdentifier: 'test',
+        internalId: 'account',
+        token: 'old',
+        refreshToken: 'refresh-old',
+      });
+      integrationManager.getAllTools.mockReturnValue({
+        test: [{ methodName: 'lookup' }],
+      });
+      refreshIntegrationService.refresh.mockResolvedValueOnce({
+        accessToken: 'new',
+        refreshToken: 'refresh-new',
+      });
+      await expect(
+        controller.triggerIntegrationTool(
+          { id: 'org' } as any,
+          'row',
+          { methodName: 'lookup', data: {} },
+          {
+            tokenScopes: { permissions: ['read'], integrationIds: ['row'] },
+          } as any
+        )
+      ).rejects.toMatchObject({
+        status: 401,
+        response: { error_class: 'platform_oauth', integration_id: 'row' },
+      });
+      expect(attempted).toEqual([
+        ['old', 'refresh-old'],
+        ['new', 'refresh-new'],
+      ]);
+      expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+      expect(integrationService.getIntegrationById).toHaveBeenCalledWith(
+        'org',
+        'row',
+        ['row']
+      );
+    } finally {
+      socialIntegrationList.pop();
+    }
   });
 
   it('stores a validated public social return URL by generated OAuth state', async () => {
@@ -167,6 +236,13 @@ describe('PublicIntegrationsController', () => {
       'EX',
       3600
     );
+    expect(integrationManager.getMigrationTarget).not.toHaveBeenCalled();
+    expect(ioRedis.set).toHaveBeenCalledWith(
+      'refreshRow:postiz-oauth-state',
+      'postiz-row-id',
+      'EX',
+      3660
+    );
     expect((ioRedis as any).set).not.toHaveBeenCalledWith(
       'refresh:postiz-oauth-state',
       'postiz-row-id',
@@ -237,6 +313,57 @@ describe('PublicIntegrationsController', () => {
       'out-of-scope-row-id',
       ['allowed-row-id']
     );
+  });
+
+  it('allows scoped write tokens to create a new media upload', async () => {
+    const guard = new ScopeGuard(new Reflector());
+    const context = {
+      getHandler: () => controller.uploadSimple,
+      getClass: () => PublicIntegrationsController,
+      switchToHttp: () => ({
+        getRequest: () => ({
+          tokenScopes: {
+            permissions: ['write'],
+            integrationIds: ['integration-1'],
+          },
+        }),
+      }),
+    } as any;
+
+    expect(guard.canActivate(context)).toBe(true);
+    await controller.uploadSimple(
+      { id: 'org-1' } as any,
+      { filename: 'upload.png', path: '/tmp/upload.png' } as any
+    );
+
+    expect(mediaService.saveFile).toHaveBeenCalledWith(
+      'org-1',
+      'upload.png',
+      '/tmp/upload.png'
+    );
+  });
+
+  it('requires an org-wide write token to start a new connection', async () => {
+    await expect(
+      controller.getIntegrationUrl(
+        'tiktok',
+        '',
+        '',
+        '',
+        { id: 'org-1' } as any,
+        {
+          tokenScopes: {
+            permissions: ['write'],
+            integrationIds: ['integration-1'],
+          },
+        } as any
+      )
+    ).rejects.toMatchObject({
+      response: {
+        msg: 'Integration-restricted tokens cannot create connections',
+      },
+      status: 403,
+    });
   });
 
   it('rejects public social return URLs outside the allowlist', async () => {
@@ -494,5 +621,151 @@ describe('PublicIntegrationsController', () => {
         integrationId: 'integration-1',
       },
     ]);
+  });
+
+  it('requires an explicit token permission on every public route', () => {
+    for (const name of Object.getOwnPropertyNames(
+      PublicIntegrationsController.prototype
+    )) {
+      const handler = Reflect.get(PublicIntegrationsController.prototype, name);
+      if (name !== 'constructor' && Reflect.hasMetadata('path', handler)) {
+        expect([
+          name,
+          Reflect.getMetadata('token_permission', handler),
+        ]).toEqual([name, expect.stringMatching(/^(read|write)$/)]);
+      }
+    }
+  });
+
+  it.each([
+    'getMedia',
+    'getMediaStatus',
+    'getMe',
+    'listGroups',
+    'createConnectLink',
+    'getNotifications',
+    'getChannelHealth',
+    'getOrgActivity',
+    'resetCredits',
+    'listUsers',
+    'getAccountOverview',
+    'getPostTimeline',
+    'generateVideo',
+    'videoFunction',
+    'startClipping',
+    'getClippings',
+    'getClipping',
+  ])('requires organization-wide access for %s', (name) => {
+    expect(
+      Reflect.getMetadata('org_wide_token', Reflect.get(controller, name))
+    ).toBe(true);
+  });
+
+  it('scopes pagination and all three post-edit operations by integration', async () => {
+    const req = {
+      tokenScopes: { permissions: ['read', 'write'], integrationIds: ['a'] },
+    } as any;
+    const org = { id: 'org' } as any;
+    const query = { page: 2 } as any;
+    const settings = { text: 'hello' };
+    await controller.getPosts(org, query, req);
+    expect(postsService.getPostsPage).toHaveBeenCalledWith(
+      'org',
+      query,
+      100,
+      undefined,
+      ['a']
+    );
+    await controller.updatePostSettings(org, 'p', { settings } as any, req);
+    expect(postsService.updatePostSettings).toHaveBeenCalledWith(
+      'org',
+      'p',
+      settings,
+      'API',
+      ['a']
+    );
+    await controller.updatePostAttachments(org, 'p', { attachments: [] }, req);
+    expect(postsService.updatePostAttachments).toHaveBeenCalledWith(
+      'org',
+      'p',
+      [],
+      'API',
+      ['a']
+    );
+    await controller.updatePostDate(
+      org,
+      'p',
+      { date: '2030-01-01', timezone: 'UTC' },
+      req
+    );
+    expect(postsService.updatePostDate).toHaveBeenCalledWith(
+      'org',
+      'p',
+      '2030-01-01',
+      'UTC',
+      ['a']
+    );
+    for (const method of [
+      controller.updatePostSettings,
+      controller.updatePostAttachments,
+      controller.updatePostDate,
+    ]) {
+      expect(Reflect.getMetadata('token_permission', method)).toBe('write');
+    }
+  });
+
+  it('requires both admin access and channel capacity to issue connect links', () => {
+    expect(
+      Reflect.getMetadata('check_policy', controller.createConnectLink)
+    ).toEqual(
+      expect.arrayContaining([
+        ['create', 'admin'],
+        ['create', 'channel'],
+      ])
+    );
+    expect(
+      Reflect.getMetadata('token_permission', controller.createConnectLink)
+    ).toBe('write');
+  });
+
+  it('applies Juston redirect policy to upstream connect links', async () => {
+    const org = { id: 'org' } as any;
+    process.env.JUSTON_RETURN_URL_ALLOWLIST_HOSTS = 'app.example';
+    for (const redirectUrl of [
+      'https://other.example/',
+      'https://guest@app.example/',
+      'javascript:alert(1)',
+    ]) {
+      await expect(
+        controller.createConnectLink(org, {
+          integration: 'x',
+          redirectUrl,
+        } as any)
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    expect(integrationService.createConnectLink).not.toHaveBeenCalled();
+    await controller.createConnectLink(org, {
+      integration: 'x',
+      redirectUrl: 'https://app.example/return',
+      allowMultiple: true,
+    });
+    expect(integrationService.createConnectLink).toHaveBeenCalledWith(
+      'org',
+      'x',
+      'https://app.example/return',
+      true
+    );
+  });
+
+  it('leaves clipping off unless explicitly enabled', () => {
+    delete process.env.ENABLE_CLIPPING;
+    const org = { id: 'org' } as any;
+    const disabled = expect.objectContaining({
+      status: 404,
+      response: { msg: 'Clipping is disabled' },
+    });
+    expect(() => controller.getClippings(org, 1)).toThrow(disabled);
+    expect(() => controller.getClipping(org, '1')).toThrow(disabled);
+    expect(() => controller.startClipping(org, {} as any)).toThrow(disabled);
   });
 });

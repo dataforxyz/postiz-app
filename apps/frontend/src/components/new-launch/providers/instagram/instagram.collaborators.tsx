@@ -39,18 +39,21 @@ const InstagramCollaborators: FC<{
   values?: any;
 }> = (props) => {
   const t = useT();
-  const { watch, register, formState, control, setValue } = useSettings();
+  const { watch, register, setValue } = useSettings();
   const { integration } = useIntegration();
   const postCurrentType = watch('post_type');
   const isTrialReel = watch('is_trial_reel');
-  // The Audio API is only available with Facebook Login, not Instagram Login
-  const supportsAudio = integration?.identifier === 'instagram';
+  // Only Facebook Login supports the Audio API and paid partnership label.
+  const isFacebookLogin = integration?.identifier === 'instagram';
 
   useEffect(() => {
-    if (postCurrentType !== 'post') {
+    if (
+      !isFacebookLogin ||
+      (postCurrentType !== undefined && postCurrentType !== 'post')
+    ) {
       setValue('audio', undefined);
     }
-  }, [postCurrentType, setValue]);
+  }, [postCurrentType, isFacebookLogin, setValue]);
 
   return (
     <>
@@ -84,7 +87,7 @@ const InstagramCollaborators: FC<{
               'instagram_audio_label',
               'Audio (Reels only - single video)'
             )}
-            disabled={!supportsAudio}
+            disabled={!isFacebookLogin}
             {...register('audio')}
           />
         </div>
@@ -113,6 +116,22 @@ const InstagramCollaborators: FC<{
               ))}
             </Select>
           )}
+        </div>
+      )}
+
+      <div className="mt-[18px]">
+        <Checkbox
+          label={t('label_made_with_ai', 'Made with AI')}
+          {...register('made_with_ai')}
+        />
+      </div>
+
+      {isFacebookLogin && (
+        <div className="mt-[18px]">
+          <Checkbox
+            label={t('label_paid_partnership', 'Paid partnership')}
+            {...register('paid_partnership')}
+          />
         </div>
       )}
     </>

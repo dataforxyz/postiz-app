@@ -1,6 +1,8 @@
 services:
   postiz:
-    image: ghcr.io/gitroomhq/postiz-app:latest
+    # This default is the upstream demo. Set POSTIZ_IMAGE to the verified
+    # Juston build before using the fork's features or mounting its database.
+    image: ${POSTIZ_IMAGE:-ghcr.io/gitroomhq/postiz-app:latest}
     container_name: postiz
     restart: always
     environment:
@@ -12,14 +14,14 @@ services:
       DATABASE_URL: 'postgresql://postiz-user:postiz-password@postiz-postgres:5432/postiz-db-local'
       REDIS_URL: 'redis://postiz-redis:6379'
       BACKEND_INTERNAL_URL: 'http://localhost:3000'
-      TEMPORAL_ADDRESS: "temporal:7233"
+      TEMPORAL_ADDRESS: 'temporal:7233'
       IS_GENERAL: 'true'
       DISABLE_REGISTRATION: 'false'
 
       # === Storage Settings
       STORAGE_PROVIDER: 'local'
       UPLOAD_DIRECTORY: '/uploads'
-      NEXT_PUBLIC_UPLOAD_DIRECTORY: '/uploads'
+      NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY: '/uploads'
 
       # === Cloudflare (R2) Settings
       # STORAGE_PROVIDER: 'cloudflare'
@@ -34,12 +36,20 @@ services:
       X_URL: ''
       X_API_KEY: ''
       X_API_SECRET: ''
+      X_OAUTH_VERSION: ''
+      X_CLIENT_ID: ''
+      X_CLIENT_SECRET: ''
       LINKEDIN_CLIENT_ID: ''
       LINKEDIN_CLIENT_SECRET: ''
       REDDIT_CLIENT_ID: ''
       REDDIT_CLIENT_SECRET: ''
       GITHUB_CLIENT_ID: ''
       GITHUB_CLIENT_SECRET: ''
+      APPLE_CLIENT_ID: ''
+      APPLE_APP_BUNDLE_ID: ''
+      APPLE_TEAM_ID: ''
+      APPLE_KEY_ID: ''
+      APPLE_PRIVATE_KEY: ''
       BEEHIIVE_API_KEY: ''
       BEEHIIVE_PUBLICATION_ID: ''
       THREADS_APP_ID: ''
@@ -51,10 +61,14 @@ services:
       TIKTOK_CLIENT_ID: ''
       TIKTOK_CLIENT_SECRET: ''
       TIKTOK_OAUTH_SCOPES: 'user.info.basic,video.upload,video.publish'
+      TIKTOK_BUSINESS_CLIENT_ID: ''
+      TIKTOK_BUSINESS_CLIENT_SECRET: ''
       PINTEREST_CLIENT_ID: ''
       PINTEREST_CLIENT_SECRET: ''
       DRIBBBLE_CLIENT_ID: ''
       DRIBBBLE_CLIENT_SECRET: ''
+      TUMBLR_CLIENT_ID: ''
+      TUMBLR_CLIENT_SECRET: ''
       DISCORD_CLIENT_ID: ''
       DISCORD_CLIENT_SECRET: ''
       DISCORD_BOT_TOKEN_ID: ''
@@ -84,6 +98,8 @@ services:
 
       # === Misc Settings
       OPENAI_API_KEY: ''
+      # Only this OAuth client can receive verified user email claims via OIDC.
+      OPENAI_OAUTH_CLIENT_ID: ''
       NEXT_PUBLIC_DISCORD_SUPPORT: ''
       NEXT_PUBLIC_POLOTNO: ''
       API_LIMIT: 30
@@ -114,7 +130,7 @@ services:
       - postiz-config:/config/
       - postiz-uploads:/uploads/
     ports:
-      - "4007:5000"
+      - '4007:5000'
     networks:
       - postiz-network
       - temporal-network
@@ -160,7 +176,7 @@ services:
     pull_policy: always
     container_name: spotlight
     ports:
-      - 8969:8969/tcp
+      - 127.0.0.1:8969:8969/tcp
     image: ghcr.io/getsentry/spotlight:latest
     networks:
       - postiz-network
@@ -202,7 +218,7 @@ services:
   temporal:
     container_name: temporal
     ports:
-      - '7233:7233'
+      - '127.0.0.1:7233:7233'
     image: temporalio/auto-setup:1.28.1
     depends_on:
       - temporal-postgresql
@@ -247,7 +263,7 @@ services:
     networks:
       - temporal-network
     ports:
-      - '8080:8080'
+      - '127.0.0.1:8080:8080'
 
 volumes:
   postgres-volume:

@@ -20,8 +20,11 @@ import isoWeek from 'dayjs/plugin/isoWeek';
 import weekOfYear from 'dayjs/plugin/weekOfYear';
 import { extend } from 'dayjs';
 import useCookie from 'react-use-cookie';
-import { newDayjs } from '@gitroom/frontend/components/layout/set.timezone';
-import { timer } from '@gitroom/helpers/utils/timer';
+import {
+  fromUtc,
+  newDayjs,
+} from '@gitroom/frontend/components/layout/set.timezone';
+import { ReconnectFeature } from '@gitroom/frontend/components/launches/reconnect.suggested';
 import { expandPostsList, expandPosts } from '@gitroom/helpers/utils/posts.list.minify';
 extend(isoWeek);
 extend(weekOfYear);
@@ -51,6 +54,9 @@ export const CalendarContext = createContext({
       }[];
     }
   >,
+  // the publish date of each post, in the user's timezone. Keyed by the post
+  // itself, the occurrences of a recurring post share the same id
+  postDates: new Map<object, dayjs.Dayjs>(),
   reloadCalendarView: () => {
     /** empty **/
   },
@@ -63,9 +69,12 @@ export const CalendarContext = createContext({
   }) => {
     /** empty **/
   },
-  changeDate: (id: string, date: dayjs.Dayjs) => {
-    /** empty **/
-  },
+  changeDate: async (
+    id: string,
+    date: dayjs.Dayjs,
+    action: 'schedule' | 'update',
+    recurring: boolean
+  ) => false,
   // List view specific
   listPosts: [] as Array<
     Post & {
@@ -84,12 +93,20 @@ export const CalendarContext = createContext({
   setListState: (state: ListStateFilter) => {
     /** empty **/
   },
+  selectedChannels: null as string[] | null,
+  setSelectedChannels: (channels: string[] | null) => {
+    /** empty **/
+  },
+  currentHour: newDayjs().startOf('hour'),
 });
 
 export interface Integrations {
   name: string;
+  originalName?: string;
   id: string;
+  internalId?: string;
   disabled?: boolean;
+  refreshNeeded?: boolean;
   inBetweenSteps: boolean;
   editor: 'none' | 'normal' | 'markdown' | 'html';
   stripLinks?: boolean;
@@ -107,6 +124,7 @@ export interface Integrations {
     name?: string;
     id?: string;
   };
+  missingFeatures?: ReconnectFeature[];
 }
 
 // Helper function to get start and end dates based on display type
@@ -137,15 +155,38 @@ function getDateRange(display: string, referenceDate?: string) {
   }
 }
 
+// The current time rounded down to the unit. It checks on every minute, so it
+// also catches up within a minute after the computer wakes up from sleep.
+export const useNow = (unit: 'minute' | 'hour' = 'minute') => {
+  const [now, setNow] = useState(() => newDayjs().startOf(unit).valueOf());
+  useEffect(() => {
+    let timeout: NodeJS.Timeout;
+    const tick = () => {
+      // same number = no re-render, so the hour clock only renders once an hour
+      setNow(newDayjs().startOf(unit).valueOf());
+      timeout = setTimeout(tick, 60000 - (Date.now() % 60000));
+    };
+    tick();
+    return () => clearTimeout(timeout);
+  }, [unit]);
+  return useMemo(() => newDayjs(now), [now]);
+};
+
 export const CalendarWeekProvider: FC<{
   children: ReactNode;
   integrations: Integrations[];
 }> = ({ children, integrations }) => {
   const fetch = useFetch();
-  const [internalData, setInternalData] = useState([] as any[]);
   const [trendings] = useState<string[]>([]);
   const searchParams = useSearchParams();
-  const [displaySaved, setDisplaySaved] = useCookie('calendar-display', 'week');
+  // A 7-column week doesn't fit a phone, so default small screens (tailwind `mobile`) to the day view
+  const [displaySaved, setDisplaySaved] = useCookie(
+    'calendar-display',
+    typeof window !== 'undefined' &&
+      window.matchMedia('(max-width: 1025px)').matches
+      ? 'day'
+      : 'week'
+  );
   const display = searchParams.get('display') || displaySaved;
 
   // List view state
@@ -165,6 +206,14 @@ export const CalendarWeekProvider: FC<{
     initStartDate && initEndDate
       ? { startDate: initStartDate, endDate: initEndDate }
       : getDateRange(display);
+
+  const [selectedChannels, setSelectedChannelsRaw] = useState<
+    string[] | null
+  >(null);
+  const setSelectedChannels = useCallback((next: string[] | null) => {
+    setSelectedChannelsRaw(next);
+    setListPage(0);
+  }, []);
 
   const [filters, setFilters] = useState({
     startDate: initialRange.startDate,
@@ -191,9 +240,12 @@ export const CalendarWeekProvider: FC<{
       endDate: newDayjs(filters.endDate).endOf('day').utc().format(),
     }).toString();
 
-    const data = await (await fetch(`/posts?${modifiedParams}`)).json();
-    return expandPosts(data);
-  }, [filters, params]);
+    const response = await fetch(`/posts?${modifiedParams}`);
+    if (!response.ok) {
+      throw new Error('Could not load the calendar');
+    }
+    return expandPosts(await response.json());
+  }, [fetch, filters]);
 
   // List view data fetcher
   const listParams = useMemo(() => {
@@ -202,8 +254,9 @@ export const CalendarWeekProvider: FC<{
       limit: '100',
       customer: filters?.customer?.toString() || '',
       state: listState,
+      ...(selectedChannels ? { integrations: selectedChannels.join(',') } : {}),
     }).toString();
-  }, [listPage, filters.customer, listState]);
+  }, [listPage, filters.customer, listState, selectedChannels]);
 
   const loadListData = useCallback(async () => {
     const response = await fetch(`/posts/list?${listParams}`);
@@ -250,7 +303,7 @@ export const CalendarWeekProvider: FC<{
     return (await fetch('/sets')).json();
   }, []);
 
-  const { data: sets, mutate } = useSWR('sets', setList, {
+  const { data: sets } = useSWR('sets', setList, {
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
     revalidateIfStale: false,
@@ -276,7 +329,9 @@ export const CalendarWeekProvider: FC<{
     }) => {
       setDisplaySaved(newFilters.display);
       setFilters(newFilters);
-      setInternalData([]);
+      if (newFilters.customer !== filters.customer) {
+        setSelectedChannels(null);
+      }
 
       // Reset page when switching to list view
       if (newFilters.display === 'list') {
@@ -291,7 +346,15 @@ export const CalendarWeekProvider: FC<{
       ].filter((f) => f);
       window.history.replaceState(null, '', `/launches?${path.join('&')}`);
     },
-    []
+    [filters.customer, setDisplaySaved, setSelectedChannels]
+  );
+
+  const filterByChannels = useCallback(
+    (list: any[]) =>
+      selectedChannels
+        ? list.filter((p) => selectedChannels.includes(p.integration.id))
+        : list,
+    [selectedChannels]
   );
 
   const posts = useMemo(() => calendarData?.posts || [], [calendarData?.posts]);
@@ -303,27 +366,49 @@ export const CalendarWeekProvider: FC<{
   const listTotalPages = Math.ceil(listTotal / 100);
 
   const changeDate = useCallback(
-    (id: string, date: dayjs.Dayjs) => {
-      setInternalData((d) =>
-        d.map((post: Post) => {
-          if (post.id === id) {
-            return {
-              ...post,
-              publishDate: date.utc().format('YYYY-MM-DDTHH:mm:ss'),
+    async (
+      id: string,
+      date: dayjs.Dayjs,
+      action: 'schedule' | 'update',
+      recurring: boolean
+    ) => {
+      const publishDate = date.utc().format();
+      // All occurrences share an id. Let the server expand the new series.
+      const movePost = (current: ReturnType<typeof expandPosts> | undefined) =>
+        !current || recurring
+          ? current
+          : {
+              ...current,
+              posts: current.posts.map((post: Post) =>
+                post.id === id ? { ...post, publishDate } : post
+              ),
             };
-          }
-          return post;
-        })
-      );
-    },
-    [posts, internalData]
-  );
 
-  useEffect(() => {
-    if (posts) {
-      setInternalData(posts);
-    }
-  }, [posts]);
+      try {
+        await mutateCalendar(
+          async (current: ReturnType<typeof expandPosts> | undefined) => {
+            const response = await fetch(`/posts/${id}/date`, {
+              method: 'PUT',
+              body: JSON.stringify({ date: publishDate, action }),
+            });
+            if (!response.ok) {
+              throw new Error('Could not update the post date');
+            }
+            return movePost(current);
+          },
+          { optimisticData: movePost, rollbackOnError: true, revalidate: false }
+        );
+        return true;
+      } catch {
+        return false;
+      } finally {
+        // Reconcile even if another drag superseded this SWR mutation, or
+        // the server saved the date but failed to restart the workflow.
+        void mutateCalendar();
+      }
+    },
+    [fetch, mutateCalendar]
+  );
 
   // Combined reload function that handles both calendar and list views
   const reloadCalendarView = useCallback(() => {
@@ -334,13 +419,27 @@ export const CalendarWeekProvider: FC<{
   // Determine loading state based on current view
   const loading = filters.display === 'list' ? listIsLoading : calendarIsLoading;
 
+  // one clock for every calendar cell, instead of a timer per cell
+  const currentHour = useNow('hour');
+
+  // every calendar cell looks for its posts in the whole list, so the dates
+  // are parsed once here instead of in each cell
+  const postDates = useMemo(
+    () =>
+      new Map<object, dayjs.Dayjs>(
+        posts.map((post: Post) => [post, fromUtc(post.publishDate)])
+      ),
+    [posts]
+  );
+
   return (
     <CalendarContext.Provider
       value={{
         trendings,
         reloadCalendarView,
         ...filters,
-        posts: calendarIsLoading ? [] : internalData,
+        posts: calendarIsLoading ? [] : filterByChannels(posts),
+        postDates,
         loading,
         integrations,
         setFilters: setFiltersWrapper,
@@ -355,6 +454,9 @@ export const CalendarWeekProvider: FC<{
         setListPage,
         listState,
         setListState,
+        selectedChannels,
+        setSelectedChannels,
+        currentHour,
       }}
     >
       {children}

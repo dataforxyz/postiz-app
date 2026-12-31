@@ -1,3 +1,25 @@
+jest.mock('@gitroom/nestjs-libraries/redis/redis.service', () => ({
+  ioRedis: { get: jest.fn(), set: jest.fn() },
+}));
+
+jest.mock('@gitroom/nestjs-libraries/openai/extract.content.service', () => ({
+  fetchLinkPreview: jest.fn(),
+}));
+
+jest.mock(
+  '@gitroom/nestjs-libraries/database/prisma/automations/automation.service',
+  () => ({
+    AutomationService: class {},
+  })
+);
+
+jest.mock(
+  '@gitroom/nestjs-libraries/database/prisma/organizations/organization.service',
+  () => ({
+    OrganizationService: class {},
+  })
+);
+
 jest.mock('@sentry/nestjs', () => ({
   metrics: {
     count: jest.fn(),
@@ -25,6 +47,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { PostsService } from './posts.service';
 
 describe('PostsService', () => {
@@ -32,13 +55,31 @@ describe('PostsService', () => {
     getPostById: jest.fn(),
     changeState: jest.fn(),
     changeDate: jest.fn(),
+    updatePublishedReleaseIfMatching: jest.fn(),
+    updateResolvedRelease: jest.fn(),
+    countPostsOutsideScope: jest.fn().mockResolvedValue(0),
+    getPosts: jest.fn(),
     createOrUpdatePost: jest.fn(),
   };
+  function mockDateWrite(result: unknown) {
+    postRepository.changeDate.mockImplementationOnce(
+      async (_org, _id, _date, _original, _action, _scope, start) => {
+        if (start) {
+          await start(Date.now() + 5000);
+        }
+        return result;
+      }
+    );
+  }
+  const withDeadline = jest.fn(
+    (_deadline: number, start: () => Promise<void>) => start()
+  );
   const integrationManager = {
     getSocialIntegration: jest.fn(),
   };
   const integrationService = {
     disconnectChannel: jest.fn(),
+    withPeriodTotals: (data: unknown) => data,
   };
   const mediaService = {};
   const shortLinkService = {};
@@ -49,6 +90,7 @@ describe('PostsService', () => {
   const temporalService = {
     client: {
       getRawClient: jest.fn(() => ({
+        withDeadline,
         workflow: {
           list: rawWorkflowList,
           start: rawWorkflowStart,
@@ -68,6 +110,7 @@ describe('PostsService', () => {
     rawWorkflowList.mockReturnValue((async function* () {})());
     rawWorkflowStart.mockResolvedValue(undefined);
     temporalService.client.getRawClient.mockReturnValue({
+      withDeadline,
       workflow: {
         list: rawWorkflowList,
         start: rawWorkflowStart,
@@ -81,7 +124,9 @@ describe('PostsService', () => {
       shortLinkService as any,
       openaiService as any,
       temporalService as any,
-      refreshIntegrationService as any
+      refreshIntegrationService as any,
+      {} as any,
+      {} as any
     );
   });
 
@@ -96,9 +141,7 @@ describe('PostsService', () => {
     });
 
     await expect(
-      service.changePostStatus('org-1', 'post-1', 'schedule', [
-        'integration-1',
-      ])
+      service.changePostStatus('org-1', 'post-1', 'schedule', ['integration-1'])
     ).resolves.toEqual({ id: 'post-1', state: 'QUEUE' });
 
     expect(postRepository.changeState).toHaveBeenCalledWith('post-1', 'QUEUE');
@@ -115,13 +158,390 @@ describe('PostsService', () => {
     });
 
     await expect(
-      service.changePostStatus('org-1', 'post-1', 'schedule', [
-        'integration-1',
-      ])
+      service.changePostStatus('org-1', 'post-1', 'schedule', ['integration-1'])
     ).rejects.toThrow(BadRequestException);
 
     expect(postRepository.changeState).not.toHaveBeenCalled();
   });
+
+  it('preserves recurrence and all post content during a scoped settings update', async () => {
+    const root = {
+      id: 'post-1',
+      parentPostId: null,
+      state: 'QUEUE',
+      publishDate: new Date('2030-01-01T12:00:00.000Z'),
+      integrationId: 'integration-1',
+      integration: {
+        id: 'integration-1',
+        providerIdentifier: 'x',
+        name: 'X',
+      },
+      group: 'group-1',
+      intervalInDays: 7,
+      settings: JSON.stringify({ oldSetting: true }),
+      tags: [{ tag: { name: 'announcement' } }],
+      content: 'main post',
+      image: JSON.stringify([{ path: 'https://media.example/main.png' }]),
+      delay: 0,
+    };
+    const comment = {
+      id: 'post-2',
+      parentPostId: 'post-1',
+      integrationId: 'integration-1',
+      content: 'thread reply',
+      image: JSON.stringify([{ path: 'https://media.example/reply.png' }]),
+      delay: 30,
+    };
+    jest
+      .spyOn(service, 'getPostsRecursively')
+      .mockResolvedValue([root, comment] as any);
+    jest.spyOn(service, 'validatePosts').mockResolvedValue([
+      {
+        emptyContent: false,
+        valid: true,
+        errors: true,
+        tooLong: false,
+      } as any,
+    ]);
+    const createPost = jest
+      .spyOn(service, 'createPost')
+      .mockResolvedValue([{ postId: 'post-1' }] as any);
+
+    await expect(
+      service.updatePostSettings(
+        'org-1',
+        'post-1',
+        { newSetting: 'value' },
+        'API',
+        ['integration-1']
+      )
+    ).resolves.toEqual({
+      postId: 'post-1',
+      publishDate: '2030-01-01T12:00:00',
+    });
+
+    const [orgId, payload, creationMethod, scope, preserveGroup] =
+      createPost.mock.calls[0];
+    expect(orgId).toBe('org-1');
+    expect(creationMethod).toBe('API');
+    expect(scope).toEqual(['integration-1']);
+    expect(preserveGroup).toBe(true);
+    expect(payload).toMatchObject({
+      date: '2030-01-01T12:00:00',
+      inter: 7,
+      type: 'update',
+      tags: [{ value: 'announcement', label: 'announcement' }],
+      posts: [
+        {
+          group: 'group-1',
+          settings: { oldSetting: true, newSetting: 'value', __type: 'x' },
+          value: [
+            {
+              content: 'main post',
+              image: [{ path: 'https://media.example/main.png' }],
+            },
+            {
+              content: 'thread reply',
+              image: [{ path: 'https://media.example/reply.png' }],
+              delay: 30,
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it('rejects settings updates outside the allowed integration scope', async () => {
+    jest.spyOn(service, 'getPostsRecursively').mockResolvedValue([
+      {
+        id: 'post-1',
+        parentPostId: null,
+        integrationId: 'foreign-integration',
+        state: 'DRAFT',
+      } as any,
+    ]);
+    const createPost = jest.spyOn(service, 'createPost');
+
+    await expect(
+      service.updatePostSettings(
+        'org-1',
+        'post-1',
+        { title: 'No access' },
+        'MCP',
+        ['integration-1']
+      )
+    ).rejects.toThrow('Post not found');
+
+    expect(createPost).not.toHaveBeenCalled();
+  });
+
+  it('checks the whole batch before writing or scheduling any channel', async () => {
+    postRepository.countPostsOutsideScope
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(1);
+    const posts = ['first', 'unavailable'].map((id) => ({
+      integration: { id: 'allowed' },
+      group: 'group-' + id,
+      value: [{ id, content: 'unchanged' }],
+      settings: { __type: 'x' },
+    }));
+    await expect(
+      service.createPost('org', { posts } as any, 'API', ['allowed'])
+    ).rejects.toThrow('Post not found');
+    expect(postRepository.countPostsOutsideScope).toHaveBeenLastCalledWith(
+      'org',
+      ['unavailable'],
+      'group-unavailable',
+      ['allowed']
+    );
+    expect(postRepository.createOrUpdatePost).not.toHaveBeenCalled();
+    expect(rawWorkflowStart).not.toHaveBeenCalled();
+  });
+
+  it('requests scoped rows before pagination and returns only public attachment fields', async () => {
+    const query = { includeAttachments: true, page: 0 } as any;
+    postRepository.getPosts.mockResolvedValue([
+      { id: 'b', publishDate: '2027-02-01', image: 'invalid' },
+      {
+        id: 'a',
+        publishDate: '2027-02-01',
+        image: JSON.stringify([
+          { path: '/media.jpg', alt: 'description', other: 'private' },
+          {},
+        ]),
+      },
+    ]);
+    await expect(
+      service.getPostsPage('org', query, 1, ['x'], ['allowed'])
+    ).resolves.toEqual({
+      page: 0,
+      limit: 1,
+      total: 2,
+      hasMore: true,
+      posts: [
+        {
+          id: 'a',
+          publishDate: '2027-02-01',
+          attachments: [{ path: '/media.jpg', alt: 'description' }],
+        },
+      ],
+    });
+    expect(postRepository.getPosts).toHaveBeenCalledWith(
+      'org',
+      query,
+      ['allowed'],
+      true,
+      ['x']
+    );
+  });
+
+  it('replaces the main workflow atomically and cleans up repeat children', async () => {
+    rawWorkflowList.mockReturnValue(
+      (async function* () {
+        yield { workflowId: 'post_42', runId: 'old-main' };
+        yield { workflowId: 'post_42_child', runId: 'old-child' };
+        // An unpinned handle could point at a replacement by cleanup time.
+        yield { workflowId: 'post_42_unpinned' };
+      })()
+    );
+    const terminate = jest.fn();
+    getWorkflowHandle.mockResolvedValue({
+      describe: () => ({ status: { name: 'RUNNING' } }),
+      terminate,
+    });
+    await service.startWorkflow('linkedin', '42', 'org', 'QUEUE');
+    expect(getWorkflowHandle).toHaveBeenCalledTimes(1);
+    expect(getWorkflowHandle).toHaveBeenCalledWith(
+      'post_42_child',
+      'old-child'
+    );
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(terminate.mock.invocationCallOrder[0]).toBeGreaterThan(
+      rawWorkflowStart.mock.invocationCallOrder[0]
+    );
+    expect(rawWorkflowStart).toHaveBeenCalledWith(
+      'postWorkflowV113',
+      expect.objectContaining({
+        workflowId: 'post_42',
+        workflowIdConflictPolicy: 'TERMINATE_EXISTING',
+        args: [{ organizationId: 'org', postId: '42', taskQueue: 'linkedin' }],
+      })
+    );
+  });
+
+  it('keeps the old repeat run when a failed reschedule restores a published post', async () => {
+    jest.spyOn((service as any).logger, 'error').mockImplementation(() => {});
+    const previous = {
+      id: '42',
+      organizationId: 'org',
+      integrationId: 'channel',
+      integration: { providerIdentifier: 'x' },
+      state: 'PUBLISHED',
+      intervalInDays: 7,
+      publishDate: new Date(0),
+      releaseId: 'old-release',
+      releaseURL: 'old-url',
+      note: 'note',
+    };
+    const changed = {
+      ...previous,
+      state: 'QUEUE',
+      publishDate: new Date('2099-04-01T12:00:00Z'),
+      releaseId: null,
+      releaseURL: null,
+      note: null,
+    };
+    postRepository.getPostById.mockResolvedValueOnce(previous);
+    mockDateWrite(changed);
+    rawWorkflowList.mockReturnValueOnce([
+      { workflowId: 'post_42_child', runId: 'old-child' },
+    ]);
+    rawWorkflowStart.mockRejectedValueOnce(new Error('temporal unavailable'));
+
+    await expect(
+      service.changeDate('org', '42', changed.publishDate.toISOString())
+    ).rejects.toThrow(ServiceUnavailableException);
+
+    expect(getWorkflowHandle).not.toHaveBeenCalled();
+    expect(withDeadline).toHaveBeenCalledWith(
+      expect.any(Number),
+      expect.any(Function)
+    );
+  });
+
+  it('keeps a successful reschedule if an old repeat run cannot be stopped', async () => {
+    const warn = jest
+      .spyOn((service as any).logger, 'warn')
+      .mockImplementation(() => {});
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: '42',
+      state: 'QUEUE',
+      integration: { providerIdentifier: 'x' },
+    });
+    const changed = { id: '42', publishDate: new Date('2099-04-01T12:00:00Z') };
+    mockDateWrite(changed);
+    rawWorkflowList.mockReturnValueOnce([
+      { workflowId: 'post_42_child', runId: 'old-child' },
+    ]);
+    getWorkflowHandle.mockRejectedValueOnce(new Error('run has closed'));
+
+    await expect(
+      service.changeDate('org', '42', changed.publishDate.toISOString())
+    ).resolves.toBe(changed);
+    expect(rawWorkflowStart).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('run has closed')
+    );
+    expect(withDeadline).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves an overdue queued upload alone while it awaits confirmation', async () => {
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'p',
+      state: 'QUEUE',
+      publishDate: new Date(0),
+    });
+    await expect(
+      service.changeDate('org', 'p', '2099-03-02T13:00:00Z', 'update')
+    ).rejects.toThrow('already due');
+    expect(postRepository.changeDate).not.toHaveBeenCalled();
+    expect(rawWorkflowStart).not.toHaveBeenCalled();
+  });
+
+  it('does not replace a run when publication wins the calendar edit race', async () => {
+    postRepository.getPostById.mockResolvedValueOnce({
+      id: 'p',
+      state: 'QUEUE',
+      publishDate: new Date('2099-01-01T12:00:00Z'),
+      integration: { providerIdentifier: 'example' },
+    });
+    postRepository.changeDate.mockRejectedValueOnce({ code: 'P2025' });
+    await expect(
+      service.changeDate('org', 'p', '2099-03-02T13:00:00Z', 'update')
+    ).rejects.toMatchObject({ status: 409 });
+    expect(rawWorkflowStart).not.toHaveBeenCalled();
+  });
+
+  it('leaves confirmation running if the original timer fires during an edit', async () => {
+    const due = new Date('2099-01-01T12:00:00Z');
+    const previous = {
+      id: 'p',
+      state: 'QUEUE',
+      publishDate: due,
+      integration: { providerIdentifier: 'example' },
+    };
+    const moved = {
+      ...previous,
+      publishDate: new Date('2099-02-01T12:00:00Z'),
+    };
+    postRepository.getPostById.mockResolvedValueOnce(previous);
+    mockDateWrite(moved);
+    jest.useFakeTimers().setSystemTime(due.getTime() - 1000);
+    try {
+      rawWorkflowList.mockReturnValueOnce(
+        (async function* () {
+          jest.setSystemTime(due);
+          yield { workflowId: 'post_p', runId: 'original' };
+        })()
+      );
+      await expect(
+        service.changeDate(
+          'org',
+          'p',
+          moved.publishDate.toISOString(),
+          'update'
+        )
+      ).rejects.toMatchObject({ status: 409 });
+      expect(withDeadline).not.toHaveBeenCalled();
+      expect(rawWorkflowList.mock.invocationCallOrder[0]).toBeLessThan(
+        postRepository.changeDate.mock.invocationCallOrder[0]
+      );
+      expect(rawWorkflowStart).not.toHaveBeenCalled();
+      expect(getWorkflowHandle).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['DRAFT', 'QUEUE'])(
+    'preserves %s state when moving an unpublished post',
+    async (state) => {
+      const root = {
+        id: 'p',
+        state,
+        integrationId: 'a',
+        publishDate: new Date('2099-01-01T12:00:00Z'),
+        integration: { providerIdentifier: 'x' },
+      };
+      jest
+        .spyOn(service, 'getPostsRecursively')
+        .mockResolvedValue([root] as any);
+      postRepository.getPostById.mockResolvedValue(root);
+      mockDateWrite({
+        ...root,
+        publishDate: new Date('2099-03-02T13:00:00Z'),
+      });
+      await expect(
+        service.updatePostDate(
+          'org',
+          'p',
+          '2099-03-02T08:00:00',
+          'America/New_York',
+          ['a']
+        )
+      ).resolves.toMatchObject({ publishDate: '2099-03-02T13:00:00' });
+      expect(postRepository.changeDate).toHaveBeenCalledWith(
+        'org',
+        'p',
+        '2099-03-02T13:00:00.000Z',
+        root,
+        'update',
+        ['a'],
+        state === 'QUEUE' ? expect.any(Function) : undefined
+      );
+      expect(rawWorkflowStart).toHaveBeenCalledTimes(state === 'QUEUE' ? 1 : 0);
+    }
+  );
 
   it('logs and throws ServiceUnavailableException when Temporal workflow.start fails', async () => {
     const loggerError = jest
@@ -154,12 +574,26 @@ describe('PostsService', () => {
     );
   });
 
-  it('does not start a workflow for DRAFT posts', async () => {
+  it('stops only the listed runs when moving to draft without a replacement', async () => {
+    rawWorkflowList.mockReturnValueOnce([
+      { workflowId: 'post_post-44', runId: 'old-main' },
+      { workflowId: 'post_post-44_repeat', runId: 'old-repeat' },
+    ]);
+    const terminate = jest.fn();
+    getWorkflowHandle.mockResolvedValue({
+      describe: () => ({ status: { name: 'RUNNING' } }),
+      terminate,
+    });
     await expect(
       service.startWorkflow('tiktok', 'post-44', 'org-1', 'DRAFT')
     ).resolves.toBeUndefined();
 
     expect(rawWorkflowStart).not.toHaveBeenCalled();
+    expect(getWorkflowHandle.mock.calls).toEqual([
+      ['post_post-44', 'old-main'],
+      ['post_post-44_repeat', 'old-repeat'],
+    ]);
+    expect(terminate).toHaveBeenCalledTimes(2);
   });
 
   it('propagates startWorkflow errors from createPost and marks orphaned QUEUE post ERROR', async () => {
@@ -212,7 +646,7 @@ describe('PostsService', () => {
         integrationId: 'integration-1',
         integration: { providerIdentifier: 'tiktok' },
       });
-    postRepository.changeDate.mockResolvedValue({ id: 'post-1' });
+    mockDateWrite({ id: 'post-1' });
     rawWorkflowStart.mockRejectedValue(new Error('temporal down'));
 
     await expect(
@@ -232,11 +666,91 @@ describe('PostsService', () => {
     await expect(
       service.changeDate('org-1', 'post-1', '2026-12-29T12:00:00Z', 'schedule')
     ).rejects.toThrow(ServiceUnavailableException);
-    expect(postRepository.changeState).toHaveBeenNthCalledWith(
-      3,
-      'post-1',
-      'ERROR'
-    );
+    expect(withDeadline).toHaveBeenCalledTimes(1);
+  });
+
+  describe('lazy release resolution', () => {
+    const post = {
+      id: 'post',
+      integrationId: 'channel',
+      integration: { id: 'channel', providerIdentifier: 'example' },
+      state: 'PUBLISHED',
+      releaseId: 'missing',
+      releaseURL: 'https://example.com/inbox#upload-1',
+      publishedAt: new Date(1234),
+    };
+    const resolved = {
+      postId: 'final',
+      releaseURL: 'https://example.com/final',
+    };
+    const postAnalytics = jest.fn().mockResolvedValue([]);
+    const updateRelease = postRepository.updatePublishedReleaseIfMatching;
+
+    beforeEach(() => {
+      integrationManager.getSocialIntegration.mockReturnValue({
+        resolveReleaseId: jest.fn().mockResolvedValue(resolved),
+        postAnalytics,
+      });
+    });
+
+    it('only reports the resolved link after a matching publication was updated', async () => {
+      postRepository.getPostById.mockResolvedValueOnce(post);
+      updateRelease.mockResolvedValueOnce(true);
+      await expect(service.getReleaseURL('org', 'post')).resolves.toEqual({
+        releaseURL: resolved.releaseURL,
+        pending: false,
+        unavailable: false,
+      });
+      expect(updateRelease).toHaveBeenCalledWith(
+        'post',
+        'missing',
+        resolved.postId,
+        resolved.releaseURL,
+        {
+          organizationId: 'org',
+          integrationId: 'channel',
+          releaseURL: post.releaseURL,
+          publishedAt: post.publishedAt,
+        }
+      );
+      expect(postRepository.updateResolvedRelease).not.toHaveBeenCalled();
+    });
+
+    it('asks the calendar to retry instead of opening a superseded inbox item', async () => {
+      postRepository.getPostById.mockResolvedValueOnce(post);
+      updateRelease.mockResolvedValueOnce(false);
+      await expect(service.getReleaseURL('org', 'post')).resolves.toMatchObject(
+        {
+          releaseURL: '',
+          pending: true,
+        }
+      );
+      expect(postRepository.updateResolvedRelease).not.toHaveBeenCalled();
+    });
+
+    it('neither fetches nor caches analytics for a stale provider result', async () => {
+      postRepository.getPostById.mockResolvedValueOnce({
+        ...post,
+        releaseId: 'pending-upload',
+      });
+      updateRelease.mockResolvedValueOnce(false);
+      await expect(
+        service.checkPostAnalytics('org', 'post', 30, false, ['channel'])
+      ).resolves.toEqual([]);
+      expect(postAnalytics).not.toHaveBeenCalled();
+      expect(ioRedis.set).not.toHaveBeenCalled();
+    });
+
+    it('keeps the PublishedWithError write independent of lazy resolution', async () => {
+      await service.updateResolvedRelease('post', 'org', 'final', 'url');
+      expect(postRepository.updateResolvedRelease).toHaveBeenCalledWith(
+        'post',
+        'org',
+        'final',
+        'url'
+      );
+      expect(updateRelease).not.toHaveBeenCalled();
+    });
   });
 
   it('checkPostAnalytics skips refresh and provider calls when integration is missing or unavailable', async () => {
@@ -409,7 +923,8 @@ describe('PostsService', () => {
       'yt-chan',
       'token-B',
       'vid-1',
-      30
+      30,
+      expect.objectContaining({ token: 'token-B' })
     );
   });
 
@@ -480,7 +995,9 @@ describe('PostsService', () => {
       .mockRejectedValueOnce(
         new RefreshToken('youtube', '{}', { message: 'expired' } as any)
       )
-      .mockResolvedValueOnce([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
+      .mockResolvedValueOnce([
+        { id: 'yt-vid', url: 'https://youtu.be/yt-vid' },
+      ]);
     postRepository.getPostById
       .mockResolvedValueOnce({
         id: 'post-2',
@@ -525,6 +1042,253 @@ describe('PostsService', () => {
 
 import { PostsRepository } from './posts.repository';
 
+describe('PostsRepository integration scope', () => {
+  const model = {
+    findMany: jest.fn(),
+    findFirst: jest.fn(),
+    update: jest.fn(),
+    upsert: jest.fn(),
+    count: jest.fn(),
+    updateMany: jest.fn(),
+  };
+  const repo = new PostsRepository(
+    { model: { post: model } } as any,
+    {} as any,
+    {} as any,
+    {} as any,
+    { model: { tagsPosts: { deleteMany: jest.fn() } } } as any,
+    {} as any,
+    {} as any
+  );
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    model.findMany.mockResolvedValue([]);
+    model.count.mockResolvedValue(0);
+  });
+
+  it('intersects provider, customer and channel restrictions on both calendar queries', async () => {
+    await repo.getPosts(
+      'org',
+      {
+        startDate: '2027-01-01',
+        endDate: '2027-01-08',
+        customer: 'customer',
+      } as any,
+      ['channel'],
+      true,
+      ['example']
+    );
+    expect(model.findMany).toHaveBeenCalledTimes(2);
+    for (const [query] of model.findMany.mock.calls) {
+      expect(query.where.integration).toMatchObject({
+        organizationId: 'org',
+        deletedAt: null,
+        customerId: 'customer',
+        id: { in: ['channel'] },
+        providerIdentifier: { in: ['example'] },
+      });
+      expect(query.select.image).toBe(true);
+    }
+  });
+
+  it('uses the same restricted filter for list rows and the total, even with client-supplied integrations', async () => {
+    await repo.getPostsList(
+      'org',
+      { customer: 'customer', integrations: ['channel', 'other'] } as any,
+      ['channel']
+    );
+    const where = model.findMany.mock.calls[0][0].where;
+    expect(where).toMatchObject({
+      integrationId: { in: ['channel'] },
+      integration: {
+        organizationId: 'org',
+        customerId: 'customer',
+        id: { in: ['channel', 'other'] },
+      },
+    });
+    expect(model.count).toHaveBeenCalledWith({ where });
+  });
+
+  it('checks existing post IDs across organizations and scoped groups before updating', async () => {
+    await repo.countPostsOutsideScope('org', ['post'], 'group', ['channel']);
+    expect(model.count).toHaveBeenCalledWith({
+      where: {
+        OR: [
+          { organizationId: { not: 'org' }, id: { in: ['post'] } },
+          {
+            organizationId: 'org',
+            integrationId: { notIn: ['channel'] },
+            OR: [{ id: { in: ['post'] } }, { group: 'group', deletedAt: null }],
+          },
+        ],
+      },
+    });
+  });
+
+  it('requires the same schedule and last edit when moving a queued post', async () => {
+    const previous = {
+      state: 'QUEUE' as const,
+      publishDate: new Date('2099-02-01T12:30:00Z'),
+      updatedAt: new Date('2099-01-01T09:15:00Z'),
+    };
+    await repo.changeDate(
+      'org',
+      'p',
+      '2099-03-02T13:00:00Z',
+      previous,
+      'update',
+      ['channel']
+    );
+    expect(model.update.mock.calls[0][0]).toEqual({
+      where: {
+        id: 'p',
+        organizationId: 'org',
+        deletedAt: null,
+        ...previous,
+        integrationId: { in: ['channel'] },
+      },
+      data: { publishDate: new Date('2099-03-02T13:00:00Z') },
+    });
+  });
+
+  it('looks up the exact internal post without falling back to another release ID', async () => {
+    await repo.getPostByForWebhookId('post', 'channel', 'org', 'internal');
+    expect(model.findMany).toHaveBeenCalledTimes(1);
+    const direct = model.findMany.mock.calls[0][0];
+    expect(direct.where).toEqual({
+      id: 'post',
+      integrationId: 'channel',
+      organizationId: 'org',
+      state: 'PUBLISHED',
+      deletedAt: null,
+      parentPostId: null,
+    });
+    expect(direct.select).not.toHaveProperty('note');
+    expect(direct.select.integration.select).not.toHaveProperty('token');
+  });
+
+  it('skips a delayed legacy placeholder even if a different upload is the last match', async () => {
+    model.findMany.mockResolvedValue([{ id: 'other' }]);
+    await expect(
+      repo.getPostByForWebhookId('missing', 'channel', 'org', 'release')
+    ).resolves.toEqual([]);
+    expect(model.findMany).not.toHaveBeenCalled();
+  });
+
+  it('only resolves a legacy release ID when exactly one publication matches', async () => {
+    model.findMany
+      .mockResolvedValueOnce([{ id: 'a' }, { id: 'b' }])
+      .mockResolvedValueOnce([{ id: 'c' }]);
+    await expect(
+      repo.getPostByForWebhookId('duplicate', 'channel', 'org', 'release')
+    ).resolves.toEqual([]);
+    expect(model.findMany.mock.calls[0][0]).toMatchObject({
+      where: {
+        releaseId: 'duplicate',
+        integrationId: 'channel',
+        organizationId: 'org',
+        state: 'PUBLISHED',
+      },
+      take: 2,
+    });
+    await expect(
+      repo.getPostByForWebhookId('unique', 'channel', 'org', 'release')
+    ).resolves.toEqual([{ id: 'c' }]);
+  });
+
+  it.each(['update', 'schedule'] as const)(
+    'only writes an existing post date when the %s save rearms its workflow',
+    async (type) => {
+      model.upsert.mockResolvedValueOnce({ id: 'post' });
+      const date = '2099-05-03T01:02:03.456Z';
+      await repo.createOrUpdatePost(
+        type,
+        'org',
+        date,
+        {
+          integration: { id: 'channel' },
+          value: [{ id: 'post', content: 'edit', image: [] }],
+        } as any,
+        [],
+        'API'
+      );
+      const { create, update } = model.upsert.mock.calls[0][0];
+      expect(create.publishDate).toEqual(new Date(date));
+      expect(update.content).toBe('edit');
+      if (type === 'update') {
+        expect(update).not.toHaveProperty('publishDate');
+        expect(update).not.toHaveProperty('state');
+      } else {
+        expect(update.publishDate).toEqual(new Date(date));
+        expect(update.state).toBe('QUEUE');
+      }
+    }
+  );
+
+  it('matches the original inbox URL even when another upload has the same missing ID', async () => {
+    model.updateMany.mockResolvedValueOnce({ count: 0 });
+    const original = {
+      organizationId: 'org',
+      integrationId: 'channel',
+      releaseURL: 'https://example.com/inbox#upload-1',
+      publishedAt: new Date(1234),
+    };
+    await expect(
+      repo.updatePublishedReleaseIfMatching(
+        'post',
+        'missing',
+        'final',
+        'https://example.com/final',
+        original
+      )
+    ).resolves.toBe(false);
+    expect(model.updateMany).toHaveBeenCalledWith({
+      where: {
+        ...original,
+        id: 'post',
+        releaseId: 'missing',
+        state: 'PUBLISHED',
+        deletedAt: null,
+      },
+      data: { releaseId: 'final', releaseURL: 'https://example.com/final' },
+    });
+  });
+
+  it('aborts the date transaction when starting the new timer fails', async () => {
+    const update = jest.fn().mockResolvedValue({ id: 'p' });
+    const transaction = jest.fn(async (run) => run({ post: { update } }));
+    const posts = new PostsRepository(
+      { model: { $transaction: transaction } } as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any,
+      {} as any
+    );
+    const start = jest.fn().mockRejectedValue(new Error('cannot start'));
+    await expect(
+      posts.changeDate(
+        'org',
+        'p',
+        '2099-04-01T12:00:00Z',
+        { state: 'QUEUE', publishDate: new Date(0), updatedAt: new Date(1) },
+        'update',
+        ['channel'],
+        start
+      )
+    ).rejects.toThrow('cannot start');
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(update.mock.invocationCallOrder[0]).toBeLessThan(
+      start.mock.invocationCallOrder[0]
+    );
+    await expect(transaction.mock.results[0].value).rejects.toThrow(
+      'cannot start'
+    );
+  });
+});
+
 describe('PostsRepository error diagnostics and guarded release updates', () => {
   it('stores Error.message instead of "{}" in recordPostError', async () => {
     const postModel = {
@@ -544,7 +1308,8 @@ describe('PostsRepository error diagnostics and guarded release updates', () => 
       {} as any,
       {} as any,
       {} as any,
-      { model: { errors: errorsModel } } as any
+      { model: { errors: errorsModel } } as any,
+      {} as any
     );
 
     await repo.recordPostError('post-1', new Error('transient 502'), [
@@ -574,6 +1339,7 @@ describe('PostsRepository error diagnostics and guarded release updates', () => 
       {} as any,
       {} as any,
       {} as any,
+      {} as any,
       {} as any
     );
 
@@ -594,8 +1360,7 @@ describe('PostsRepository error diagnostics and guarded release updates', () => 
       },
       data: {
         releaseId: '7482910384756192519',
-        releaseURL:
-          'https://www.tiktok.com/@creator/video/7482910384756192519',
+        releaseURL: 'https://www.tiktok.com/@creator/video/7482910384756192519',
       },
     });
 

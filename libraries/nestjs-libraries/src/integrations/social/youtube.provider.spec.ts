@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 
+import { google } from 'googleapis';
 import { YoutubeProvider } from './youtube.provider';
 
 const EXPECTED_YOUTUBE_SCOPES = [
@@ -34,7 +35,41 @@ describe('YoutubeProvider OAuth scopes', () => {
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     process.env = ORIGINAL_ENV;
+  });
+
+  it('matches the selected brand channel against this login on first save and reconnect', async () => {
+    const list = jest.fn().mockResolvedValue({
+      data: {
+        items: [
+          { id: 'personal', snippet: { title: 'Personal' } },
+          { id: 'brand', snippet: { title: 'Brand' } },
+        ],
+      },
+    });
+    jest
+      .spyOn(google, 'youtube')
+      .mockReturnValue({ channels: { list } } as any);
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const provider = new YoutubeProvider();
+    await expect(
+      provider.fetchPageInformation('access', { id: 'brand' })
+    ).resolves.toMatchObject({ id: 'brand', name: 'Brand' });
+    await expect(
+      provider.reConnect('login', 'brand', 'renewed')
+    ).resolves.toMatchObject({ id: 'brand', accessToken: 'renewed' });
+    await expect(
+      provider.fetchPageInformation('access', { id: 'other' })
+    ).rejects.toThrow('Channel not found');
+    await expect(
+      provider.reConnect('login', 'other', 'renewed')
+    ).rejects.toThrow('Channel not found');
+    expect(list).toHaveBeenCalledTimes(4);
+    for (const [query] of list.mock.calls) {
+      expect(query.mine).toBe(true);
+      expect(query).not.toHaveProperty('id');
+    }
   });
 
   it('requests only the YouTube scopes needed for channel connection, uploads, and analytics reads', async () => {

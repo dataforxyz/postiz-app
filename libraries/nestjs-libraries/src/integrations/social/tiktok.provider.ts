@@ -1,25 +1,30 @@
+import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
 import {
   AnalyticsData,
   AuthTokenDetails,
+  PendingCheckResponse,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import dayjs from 'dayjs';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import {
   BadBody,
+  Disconnect,
+  RefreshToken,
   SocialAbstract,
   ValidityMedia,
+  rangeReadFailure,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { TikTokDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/tiktok.dto';
 import { timer } from '@gitroom/helpers/utils/timer';
+import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
-import { createReadStream, statSync } from 'fs';
-import { join, normalize } from 'node:path';
-import type { Integration } from '@prisma/client';
-import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
-import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
+import { createReadStream } from 'fs';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+import { Integration } from '@prisma/client';
+import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 
 const DEFAULT_TIKTOK_OAUTH_SCOPES = [
   'user.info.basic',
@@ -132,7 +137,12 @@ function canReadTikTokVideos(scopes: string[]) {
 }
 
 @Rules(
-  'TikTok can have one video or one picture or multiple pictures, it cannot be without an attachment'
+  [
+    'TikTok can have one video or one picture or multiple pictures, it cannot be without an attachment.',
+    'content_posting_method=DIRECT_POST publishes the post to the account. content_posting_method=UPLOAD does NOT publish: it only sends the media to the user inbox of the TikTok app, where the user must manually complete and publish it within 24 hours or it is discarded. Use DIRECT_POST unless the user explicitly asks to review or edit the post inside the TikTok app first.',
+    'With content_posting_method=UPLOAD, TikTok ignores every setting except the title / post content, and keeps those for photo posts only - a video arrives in the inbox without its caption (the description is empty or just "#Postiz"), so the user has to type the caption in the TikTok app. Never tell the user that video_made_with_ai, privacy_level, duet, stitch, comment, autoAddMusic, brand_content_toggle or brand_organic_toggle will be applied in UPLOAD mode - they are silently discarded. If the user asks for any of those settings, tell them it requires DIRECT_POST.',
+    'video_made_with_ai, duet and stitch apply to video posts only. TikTok has no equivalent field for photo posts, so those settings are discarded when the attachment is a picture.',
+  ].join(' ')
 )
 export class TiktokProvider extends SocialAbstract implements SocialProvider {
   identifier = 'tiktok';
@@ -167,12 +177,28 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     ) {
       return 'You need one media';
     }
+
+    // TikTok fails the whole photo post when a single image is oversized, and
+    // the status only says `picture_size_check_failed` without naming it.
+    if (firstItems?.every((p) => (p?.path?.indexOf?.('mp4') ?? -1) === -1)) {
+      const dimensions = await Promise.all(
+        firstItems?.map((p) => this.getImageDimensions(p?.path)) ?? []
+      );
+      const tooBig = dimensions.findIndex(
+        (p) => Math.min(p?.width ?? 0, p?.height ?? 0) > 1080
+      );
+      if (tooBig > -1) {
+        return `Image ${tooBig + 1} is ${dimensions[tooBig]?.width}x${
+          dimensions[tooBig]?.height
+        }, TikTok allows a maximum of 1080px on the shorter side`;
+      }
+    }
     return true;
   }
 
   override handleErrors(body: string):
     | {
-        type: 'refresh-token' | 'bad-body';
+        type: 'refresh-token' | 'bad-body' | 'disconnect';
         value: string;
       }
     | undefined {
@@ -297,10 +323,14 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       };
     }
 
+    // TikTok limits how many users of this app can post per day: refreshing
+    // the token cannot help, the channel must be re-connected (and can be
+    // migrated to another app via MIGRATE_PROVIDERS).
     if (body.indexOf('reached_active_user_cap') > -1) {
       return {
-        type: 'bad-body' as const,
-        value: 'Daily active user quota reached, please try again later',
+        type: 'disconnect' as const,
+        value:
+          'TikTok daily user limit reached, please re-connect your account',
       };
     }
 
@@ -355,7 +385,8 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     if (body.indexOf('picture_size_check_failed') > -1) {
       return {
         type: 'bad-body' as const,
-        value: 'Video must be at least 720p, Picture must no exceed 1080p',
+        value:
+          'Media size not supported by TikTok: images up to 1080px on the shorter side, videos at least 360px on both sides',
       };
     }
 
@@ -378,7 +409,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       refresh_token: refreshToken,
     };
 
-    const { access_token, refresh_token, ...all } = await (
+    const { access_token, refresh_token, expires_in } = await (
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -387,7 +418,6 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
         body: new URLSearchParams(value).toString(),
       })
     ).json();
-    const scopes = this.scopes;
 
     const {
       data: {
@@ -395,9 +425,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       },
     } = await (
       await fetch(
-        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
-          scopes
-        )}`,
+        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(this.scopes)}`,
         {
           method: 'GET',
           headers: {
@@ -409,7 +437,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
     return {
       refreshToken: refresh_token,
-      expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
+      expiresIn: Math.min(Number(expires_in) || 7200, 7200),
       accessToken: access_token,
       id: open_id.replace(/-/g, ''),
       name: display_name,
@@ -419,8 +447,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
   }
 
   async generateAuthUrl() {
-    const state = Math.random().toString(36).substring(2);
-    const scopes = this.scopes;
+    const state = makeSecureId(16);
 
     return {
       url:
@@ -435,7 +462,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
         )}` +
         `&state=${state}` +
         `&response_type=code` +
-        `&scope=${encodeURIComponent(scopes.join(','))}`,
+        `&scope=${encodeURIComponent(this.scopes.join(','))}`,
       codeVerifier: state,
       state,
     };
@@ -459,8 +486,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       }${process?.env?.FRONTEND_URL}/integrations/social/tiktok`,
     };
 
-    const scopes = this.scopes;
-    const { access_token, refresh_token, scope } = await (
+    const { access_token, refresh_token, scope, expires_in } = await (
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -470,7 +496,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       })
     ).json();
 
-    this.checkScopes(scopes, scope);
+    this.checkScopes(this.scopes, scope || []);
 
     const {
       data: {
@@ -478,9 +504,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       },
     } = await (
       await fetch(
-        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
-          scopes
-        )}`,
+        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(this.scopes)}`,
         {
           method: 'GET',
           headers: {
@@ -495,7 +519,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       name: display_name,
       accessToken: access_token,
       refreshToken: refresh_token,
-      expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
+      expiresIn: Math.min(Number(expires_in) || 7200, 7200),
       picture: avatar_url,
       username: username,
     };
@@ -568,69 +592,79 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     return null;
   }
 
-  private async uploadedVideoSuccess(
-    profile: string | null | undefined,
-    publishId: string,
+  // Single status check for a publish_id, no loops and no timers: `postPending` returns
+  // a `pending` PostResponse right after the upload, and the post workflow polls
+  // this method with durable timers, so a stuck/retried check can never re-run
+  // the publish and duplicate the post.
+  override async checkPostStatus(
     accessToken: string,
-    isPhoto = false
-  ): Promise<{ url: string; id: string }> {
-    let publishCompletePollsWithoutId = 0;
-
-    for (let i = 0; i < TIKTOK_MAX_UPLOAD_STATUS_POLLS; i++) {
-      // ~9 minutes at 20s interval
-      const { status, postIds, raw: post } =
-        await this.fetchTikTokPublishStatus(publishId, accessToken);
-
-      if (status === 'SEND_TO_USER_INBOX') {
-        return {
-          url: 'https://www.tiktok.com/messages?lang=en',
-          id: 'missing',
-        };
+    pendingData: { publishId: string; isPhoto?: boolean },
+    integration: Pick<Integration, 'profile'>
+  ): Promise<PendingCheckResponse> {
+    let result: TikTokPublishStatusResult;
+    try {
+      result = await this.fetchTikTokPublishStatus(pendingData.publishId, accessToken);
+    } catch (err) {
+      if (err instanceof RefreshToken || err instanceof Disconnect) {
+        throw err;
       }
 
-      if (status === 'PUBLISH_COMPLETE') {
-        if (postIds.length > 0) {
-          const videoId = postIds[0];
-          return {
-            url: buildTikTokPostUrl(profile, videoId, isPhoto),
-            id: videoId,
-          };
-        }
-
-        publishCompletePollsWithoutId += 1;
-        if (
-          publishCompletePollsWithoutId <= TIKTOK_PUBLISH_COMPLETE_ID_POLLS &&
-          i < TIKTOK_MAX_UPLOAD_STATUS_POLLS - 1
-        ) {
-          await timer(TIKTOK_STATUS_POLL_INTERVAL_MS);
-          continue;
-        }
-
-        return {
-          url: buildTikTokProfileUrl(profile),
-          id: publishId,
-        };
-      }
-
-      if (status === 'FAILED') {
-        const handleError = this.handleErrors(JSON.stringify(post));
-        throw new BadBody(
-          'titok-error-upload',
-          JSON.stringify(post),
-          Buffer.from(JSON.stringify(post)),
-          handleError?.value || ''
-        );
-      }
-
-      await timer(TIKTOK_STATUS_POLL_INTERVAL_MS);
+      // Transient API error while checking the status: the post may already
+      // be live, so keep polling instead of failing it - if the API stays
+      // broken the caller exhausts its checks and warns the user properly.
+      return { status: 'pending', pendingData };
     }
 
-    throw new BadBody(
-      'titok-error-upload',
-      JSON.stringify({}),
-      Buffer.from(JSON.stringify({})),
-      'TikTok refused to publish your post'
-    );
+    const { status, postIds: [publicPostId], raw: post } = result;
+
+    if (status === 'SEND_TO_USER_INBOX') {
+      // the id stays 'missing' until the user publishes the draft - the
+      // publish id rides in the URL fragment so resolveReleaseId can ask later
+      return {
+        status: 'completed',
+        releaseURL: `https://www.tiktok.com/messages?lang=en#${pendingData.publishId}`,
+        postId: 'missing',
+      };
+    }
+
+    if (status === 'PUBLISH_COMPLETE') {
+      // Until moderation supplies a public ID, keep the publish ID and ask
+      // the workflow for read-only follow-up. Inbox drafts are handled above.
+      const isPhoto =
+        pendingData.isPhoto ?? pendingData.publishId.startsWith('p_');
+      return {
+        status: 'completed',
+        releaseURL: publicPostId
+          ? buildTikTokPostUrl(integration.profile, publicPostId, isPhoto)
+          : buildTikTokProfileUrl(integration.profile),
+        postId: publicPostId || pendingData.publishId,
+        ...(!publicPostId ? { releaseLookup: { isPhoto } } : {}),
+      };
+    }
+
+    if (status === 'FAILED') {
+      const handleError = this.handleErrors(JSON.stringify(post));
+      throw new BadBody(
+        'tiktok-error-upload',
+        JSON.stringify(post),
+        Buffer.from(JSON.stringify(post)),
+        handleError?.value || ''
+      );
+    }
+
+    return { status: 'pending', pendingData };
+  }
+
+  // UPLOAD does not publish - it only drops the media into the user's TikTok
+  // inbox - so only an explicit UPLOAD selects it. A missing value (drafts, or
+  // any caller that skipped the setting) publishes instead of silently landing
+  // in the inbox.
+  private contentPostingMethod(
+    firstPost: PostDetails<TikTokDto>
+  ): TikTokDto['content_posting_method'] {
+    return firstPost?.settings?.content_posting_method === 'UPLOAD'
+      ? 'UPLOAD'
+      : 'DIRECT_POST';
   }
 
   private postingMethod(
@@ -648,7 +682,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
   private buildTikokPostInfoBody(firstPost: PostDetails<TikTokDto>) {
     const isPhoto = !hasExtension(firstPost?.media?.[0]?.path, 'mp4');
-    const method = firstPost?.settings?.content_posting_method;
+    const method = this.contentPostingMethod(firstPost);
 
     if (method === 'DIRECT_POST') {
       return {
@@ -687,6 +721,12 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
           ...(isPhoto
             ? {
                 auto_add_music: firstPost.settings.autoAddMusic === 'yes',
+              }
+            : {}),
+          ...(!isPhoto && firstPost?.media?.[0]?.thumbnailTimestamp != null
+            ? {
+                video_cover_timestamp_ms:
+                  firstPost?.media?.[0]?.thumbnailTimestamp,
               }
             : {}),
         },
@@ -793,10 +833,10 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
   // ---------------------------------------------------------------------------
   // NEW FILE_UPLOAD IMPLEMENTATION (no PULL_FROM_URL for videos)
   // ---------------------------------------------------------------------------
-  // TikTok requires chunk_size to be a whole MiB between 5 MiB and 64 MiB.
-  // The final request may carry chunk_size plus the remainder, so count fixed
-  // 10 MiB chunks with floor rather than declaring a tiny extra chunk. This
-  // matches TikTok's FILE_UPLOAD contract and the upstream implementation.
+  // TikTok video chunk constraints: a chunk must be between 5MB and 64MB.
+  // When the whole file fits in a single chunk (<= 64MB) we upload it in one
+  // request; otherwise we split it into 10MB chunks (the final chunk carries
+  // the remainder, which TikTok allows to exceed chunk_size).
   private static readonly TIKTOK_MAX_SINGLE_CHUNK = 64 * 1024 * 1024;
   private static readonly TIKTOK_CHUNK_SIZE = 10 * 1024 * 1024;
 
@@ -812,122 +852,87 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
-  private tiktokLocalUploadPath(path: string) {
-    const frontendUrl = process.env.FRONTEND_URL?.replace(/\/+$/, '');
-    const uploadDirectory = process.env.UPLOAD_DIRECTORY;
-    if (!frontendUrl || !uploadDirectory) {
-      return null;
-    }
-
-    const localUploadsUrl = `${frontendUrl}/uploads/`;
-    if (!path.startsWith(localUploadsUrl)) {
-      return null;
-    }
-
-    const publicPath = decodeURIComponent(new URL(path).pathname).replace(
-      /^\/uploads\//,
-      ''
-    );
-    const uploadRoot = normalize(uploadDirectory);
-    const resolvedPath = normalize(join(uploadRoot, publicPath));
-    const uploadRootWithSlash = uploadRoot.endsWith('/')
-      ? uploadRoot
-      : `${uploadRoot}/`;
-
-    return resolvedPath.startsWith(uploadRootWithSlash) ? resolvedPath : null;
-  }
-
-  // Resolves the total byte size of the media without loading it into memory:
-  // a HEAD request for remote URLs, statSync for local files.
   private async tiktokMediaSize(path: string): Promise<number> {
-    const localUploadPath = this.tiktokLocalUploadPath(path);
-    if (localUploadPath) {
-      return statSync(localUploadPath).size;
+    const source = this.localUploadPath(path) || path;
+    try {
+      return await this.mediaSize(source, 'tiktok-error-upload');
+    } catch (err) {
+      if (!(err instanceof BadBody) || !source.startsWith('http')) {
+        throw err;
+      }
     }
 
-    if (path.indexOf('http') === 0) {
-      const dispatcher = getSsrfSafeDispatcher();
-      const head = await fetch(path, {
-        method: 'HEAD',
-        dispatcher,
-      } as any);
-      const headLength = Number(head.headers.get('content-length'));
-      if (head.ok && Number.isFinite(headLength) && headLength > 0) {
-        return headLength;
-      }
-
-      // Some private object stores reject or omit metadata on a presigned HEAD
-      // even though the same read-only signature authorizes GET. Probe one byte
-      // and use Content-Range's total without downloading the video.
-      const probe = await fetch(path, {
-        headers: { Range: 'bytes=0-0' },
-        dispatcher,
-      } as any);
-      const contentRange = probe.headers.get('content-range') || '';
-      const rangeTotal = Number(contentRange.match(/\/(\d+)$/)?.[1]);
-      if (
-        probe.status === 206 &&
-        Number.isFinite(rangeTotal) &&
-        rangeTotal > 0
-      ) {
-        await probe.body?.cancel();
-        return rangeTotal;
-      }
-      await probe.body?.cancel();
-
-      throw new BadBody(
-        'tiktok-error-upload',
-        '{}',
-        Buffer.from('{}'),
-        'Could not determine the video size for TikTok upload'
-      );
+    // A signed GET can be valid even if the object store rejected HEAD.
+    // Read only the size from the range metadata and release the response.
+    const probe = await fetch(source, {
+      headers: { Range: 'bytes=0-0', 'accept-encoding': 'identity' },
+      dispatcher: getSsrfSafeDispatcher(),
+    } as any);
+    const contentRange = probe.headers.get('content-range') || '';
+    const size = Number(contentRange.match(/^bytes 0-0\/(\d+)$/i)?.[1]);
+    await probe.body?.cancel().catch(() => {});
+    if (probe.status === 206 && Number.isSafeInteger(size) && size > 0) {
+      return size;
     }
 
-    return statSync(path).size;
+    throw new BadBody(
+      'tiktok-error-upload',
+      '{}',
+      Buffer.from('{}'),
+      'Could not determine the video size for TikTok upload'
+    );
   }
 
   // Returns a streaming body for the [start, end] byte range of the media so we
   // never hold the whole file in memory: a ranged GET for remote URLs, a ranged
-  // read stream for local files.
+  // read stream for local files. `release` drops the source when the upload
+  // ends without reading it to the end, so its connection is not held open.
   private async tiktokChunkStream(
     path: string,
     start: number,
     end: number,
     videoSize: number
   ) {
-    const localUploadPath = this.tiktokLocalUploadPath(path);
-    if (localUploadPath) {
-      return createReadStream(localUploadPath, { start, end });
-    }
-
-    if (path.indexOf('http') === 0) {
+    const localPath = this.localUploadPath(path);
+    if (!localPath && path.startsWith('http')) {
+      const controller = new AbortController();
+      // identity encoding so the store keeps content-length and can answer
+      // with the requested range, matching every other media read
       const response = await fetch(path, {
-        headers: { Range: `bytes=${start}-${end}` },
+        headers: {
+          Range: `bytes=${start}-${end}`,
+          'accept-encoding': 'identity',
+        },
         dispatcher: getSsrfSafeDispatcher(),
+        signal: controller.signal,
       } as any);
-      const expectedLength = end - start + 1;
-      const responseLength = Number(response.headers.get('content-length'));
-      const isWholeFile = start === 0 && expectedLength === videoSize;
-      const statusMatchesRange = response.status === 206;
-      const statusMatchesWholeFile = isWholeFile && response.status === 200;
 
+      // A store may ignore Range only when this chunk is the entire file.
+      const wholeFile = start === 0 && end + 1 === videoSize;
+      const length = response.headers.get('content-length');
+      const range = response.headers.get('content-range');
       if (
-        !response.ok ||
-        (!statusMatchesRange && !statusMatchesWholeFile) ||
-        (Number.isFinite(responseLength) && responseLength !== expectedLength)
+        (response.status !== 206 && !(wholeFile && response.status === 200)) ||
+        (length !== null && Number(length) !== end - start + 1) ||
+        (range !== null && range !== `bytes ${start}-${end}/${videoSize}`)
       ) {
+        await response.body?.cancel().catch(() => {});
         throw new BadBody(
           'tiktok-error-upload',
+          rangeReadFailure(response),
           '{}',
-          Buffer.from('{}'),
-          'Could not read the requested video chunk for TikTok upload'
+          'The media storage did not return the requested byte range, please try again'
         );
       }
 
-      return response.body;
+      return { body: response.body, release: () => controller.abort() };
     }
 
-    return createReadStream(path, { start, end });
+    const stream = createReadStream(
+      localPath || this.localMediaPath(path, 'tiktok-error-upload'),
+      { start, end }
+    );
+    return { body: stream, release: () => stream.destroy() };
   }
 
   // Streams the video bytes to the upload_url returned by the init call.
@@ -945,37 +950,84 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       const start = i * chunkSize;
       const end =
         i === totalChunkCount - 1 ? videoSize - 1 : start + chunkSize - 1;
-      const contentLength = end - start + 1;
 
-      const body = await this.tiktokChunkStream(path, start, end, videoSize);
-
-      const upload = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': contentType,
-          'Content-Length': String(contentLength),
-          'Content-Range': `bytes ${start}-${end}/${videoSize}`,
-        },
-        body,
-        // Required by undici when streaming a request body.
-        duplex: 'half',
-      } as any);
-
-      if (
-        upload.status !== 200 &&
-        upload.status !== 201 &&
-        upload.status !== 206
-      ) {
-        const text = await upload.text().catch(() => '{}');
-        const handleError = this.handleErrors(text);
-        throw new BadBody(
-          'tiktok-error-upload',
-          text,
-          Buffer.from(text),
-          handleError?.value || 'Failed to upload the video to TikTok'
-        );
-      }
+      await this.uploadTikTokChunk(
+        uploadUrl,
+        path,
+        start,
+        end,
+        videoSize,
+        contentType
+      );
     }
+  }
+
+  // TikTok documents a 5xx on a chunk as a gateway or internal error and asks
+  // to submit the chunk again, so the source stream is re-opened per attempt.
+  // 429 is retried the same way this.fetch does.
+  private async uploadTikTokChunk(
+    uploadUrl: string,
+    path: string,
+    start: number,
+    end: number,
+    videoSize: number,
+    contentType: string,
+    totalRetries = 0
+  ): Promise<void> {
+    const { body, release } = await this.tiktokChunkStream(path, start, end, videoSize);
+
+    setHeartbeatDetails(`tiktok: upload chunk ${start}-${end}`);
+
+    const upload = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(end - start + 1),
+        'Content-Range': `bytes ${start}-${end}/${videoSize}`,
+      },
+      body,
+      // Required by undici when streaming a request body.
+      duplex: 'half',
+    } as any).catch((err) => {
+      release();
+      throw err;
+    });
+
+    if (
+      upload.status === 200 ||
+      upload.status === 201 ||
+      upload.status === 206
+    ) {
+      return;
+    }
+
+    // TikTok can answer before reading the whole chunk
+    release();
+    const text = await upload.text().catch(() => '{}');
+
+    if (
+      (upload.status >= 500 || upload.status === 429) &&
+      totalRetries <= 2
+    ) {
+      await timer(5000);
+      return this.uploadTikTokChunk(
+        uploadUrl,
+        path,
+        start,
+        end,
+        videoSize,
+        contentType,
+        totalRetries + 1
+      );
+    }
+
+    const handleError = this.handleErrors(text);
+    throw new BadBody(
+      'tiktok-error-upload',
+      text,
+      Buffer.from(text),
+      handleError?.value || 'Failed to upload the video to TikTok'
+    );
   }
 
   private buildTikokSourceInfoBody(
@@ -989,7 +1041,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     if (isPhoto) {
       return {
         post_mode:
-          firstPost?.settings?.content_posting_method === 'DIRECT_POST'
+          this.contentPostingMethod(firstPost) === 'DIRECT_POST'
             ? 'DIRECT_POST'
             : 'MEDIA_UPLOAD',
         media_type: 'PHOTO',
@@ -1013,7 +1065,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
-  async post(
+  async postPending(
     id: string,
     accessToken: string,
     postDetails: PostDetails<TikTokDto>[],
@@ -1035,7 +1087,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     } = await (
       await this.fetch(
         `https://open.tiktokapis.com/v2/post/publish${this.postingMethod(
-          firstPost.settings.content_posting_method,
+          this.contentPostingMethod(firstPost),
           isPhoto
         )}`,
         {
@@ -1054,29 +1106,119 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
     // Videos: stream the bytes to the upload_url returned by the init call.
     if (!isPhoto && upload_url && videoSize) {
-      await this.uploadTikTokVideoBytes(
-        upload_url,
-        videoPath,
-        videoSize,
-        'video/mp4'
-      );
+      try {
+        await this.uploadTikTokVideoBytes(
+          upload_url,
+          videoPath,
+          videoSize,
+          'video/mp4'
+        );
+      } catch (err) {
+        // An explicit rejection from TikTok: the post won't publish, fail it
+        if (err instanceof BadBody) {
+          throw err;
+        }
+
+        // A network error here is ambiguous - TikTok may have received all
+        // the bytes and still publish. Return pending and let checkPostStatus
+        // deliver TikTok's own verdict instead of letting the caller retry
+        // the publish.
+      }
     }
 
-    const { url, id: videoId } = await this.uploadedVideoSuccess(
-      integration.profile,
-      publish_id,
-      accessToken,
-      isPhoto
-    );
-
+    // The publish is now irreversible on TikTok's side: return `pending` so the
+    // workflow polls checkPostStatus instead of blocking (and possibly timing
+    // out and re-posting) inside this activity.
     return [
       {
         id: firstPost.id,
-        releaseURL: url,
-        postId: String(videoId),
+        releaseURL: '',
+        postId: '',
+        status: 'pending',
+        pendingData: { publishId: publish_id, isPhoto },
+      },
+    ];
+  }
+
+  // Old blocking behavior, kept for workflow versions before v1.0.6 that still
+  // run (scheduled posts sleep inside them until publish time) and don't know
+  // how to resolve a `pending` response - they keep polling inside the
+  // activity exactly like before.
+  async post(
+    id: string,
+    accessToken: string,
+    postDetails: PostDetails<TikTokDto>[],
+    integration: Integration
+  ): Promise<PostResponse[]> {
+    const [response] = await this.postPending(
+      id,
+      accessToken,
+      postDetails,
+      integration
+    );
+
+    const published = await this.uploadedVideoSuccess(
+      integration.profile,
+      response.pendingData.publishId,
+      accessToken,
+      response.pendingData.isPhoto
+    );
+    return [
+      {
+        id: response.id,
+        releaseURL: published.url,
+        postId: published.id,
         status: 'success',
       },
     ];
+  }
+
+  private async uploadedVideoSuccess(
+    profile: string | null | undefined,
+    publishId: string,
+    accessToken: string,
+    isPhoto = publishId.startsWith('p_')
+  ): Promise<{ url: string; id: string }> {
+    const started = Date.now();
+    let completePollsWithoutId = 0;
+    for (let attempt = 0; attempt < TIKTOK_MAX_UPLOAD_STATUS_POLLS; attempt++) {
+      const check = await this.checkPostStatus(
+        accessToken,
+        { publishId, isPhoto },
+        { profile: profile ?? null }
+      );
+      if (check.status === 'completed') {
+        if (check.postId !== publishId) {
+          return { url: check.releaseURL, id: check.postId };
+        }
+        // Moderation can delay the public ID after PUBLISH_COMPLETE.
+        if (++completePollsWithoutId > TIKTOK_PUBLISH_COMPLETE_ID_POLLS) {
+          break;
+        }
+      }
+
+      // Leave time for the old workflow to record the result without
+      // timing out and repeating the irreversible upload.
+      if (Date.now() - started > 8 * 60 * 1000 || attempt === TIKTOK_MAX_UPLOAD_STATUS_POLLS - 1) {
+        break;
+      }
+      await timer(TIKTOK_STATUS_POLL_INTERVAL_MS);
+    }
+
+    if (completePollsWithoutId) {
+      return { url: buildTikTokProfileUrl(profile), id: publishId };
+    }
+
+    throw new BadBody(
+      'tiktok-error-upload',
+      JSON.stringify({}),
+      Buffer.from(JSON.stringify({})),
+      'TikTok refused to publish your post'
+    );
+  }
+
+  analyticsDays() {
+    return [7, 30];
   }
 
   async analytics(
@@ -1109,6 +1251,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
             result.push({
               label: 'Followers',
               percentageChange: 0,
+              aggregation: 'latest',
               data: [{ total: String(userStats.follower_count), date: today }],
             });
           }
@@ -1117,6 +1260,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
             result.push({
               label: 'Following',
               percentageChange: 0,
+              aggregation: 'latest',
               data: [{ total: String(userStats.following_count), date: today }],
             });
           }
@@ -1125,6 +1269,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
             result.push({
               label: 'Total Likes',
               percentageChange: 0,
+              aggregation: 'latest',
               data: [{ total: String(userStats.likes_count), date: today }],
             });
           }
@@ -1133,6 +1278,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
             result.push({
               label: 'Videos',
               percentageChange: 0,
+              aggregation: 'latest',
               data: [{ total: String(userStats.video_count), date: today }],
             });
           }
@@ -1196,24 +1342,28 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
           result.push({
             label: 'Views',
             percentageChange: 0,
+            aggregation: 'latest',
             data: [{ total: String(totalViews), date: today }],
           });
 
           result.push({
             label: 'Recent Likes',
             percentageChange: 0,
+            aggregation: 'latest',
             data: [{ total: String(totalLikes), date: today }],
           });
 
           result.push({
             label: 'Recent Comments',
             percentageChange: 0,
+            aggregation: 'latest',
             data: [{ total: String(totalComments), date: today }],
           });
 
           result.push({
             label: 'Recent Shares',
             percentageChange: 0,
+            aggregation: 'latest',
             data: [{ total: String(totalShares), date: today }],
           });
         }
@@ -1221,6 +1371,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
       return result;
     } catch (err) {
+      if (err instanceof RefreshToken || err instanceof Disconnect) throw err;
       console.error('Error fetching TikTok analytics:', err);
       return [];
     }
@@ -1259,9 +1410,87 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
         url: v.cover_image_url,
       }));
     } catch (err) {
+      if (err instanceof RefreshToken || err instanceof Disconnect) throw err;
       console.error('Error fetching TikTok missing content:', err);
       return [];
     }
+  }
+
+  // Posts published before moderation finished keep their publish_id
+  // (v_pub_file~... / p_pub_url~...) as releaseId - resolve it to the post id
+  async resolveReleaseId(
+    accessToken: string,
+    releaseId: string,
+    integration: Integration,
+    settings: any,
+    releaseURL: string
+  ) {
+    // a draft sent to the inbox (UPLOAD) is stored as 'missing' with its
+    // publish id in the URL fragment
+    const draft = releaseId === 'missing';
+    const publishId = draft ? releaseURL?.split('#')[1] || '' : releaseId;
+    if (
+      publishId.indexOf('_pub_') === -1 &&
+      publishId.indexOf('_inbox_') === -1
+    ) {
+      return undefined;
+    }
+
+    // TikTok only gives a post id to posts published for public viewership
+    // (a draft ignores the privacy setting, the user picks it in the app)
+    if (
+      !draft &&
+      ['SELF_ONLY', 'MUTUAL_FOLLOW_FRIENDS', 'FOLLOWER_OF_CREATOR'].includes(
+        settings?.privacy_level
+      )
+    ) {
+      return { unavailable: true as const };
+    }
+
+    const { status, postIds: [publicPostId] } =
+      await this.fetchTikTokPublishStatus(publishId, accessToken);
+
+    if (draft && status === 'FAILED') {
+      console.warn(`TikTok inbox upload ${publishId} failed after delivery`);
+    }
+
+    if (!publicPostId) {
+      // a draft with no public post (not published yet, or published as
+      // non-public) keeps opening the inbox instead of asking to retry
+      return draft ? undefined : { pending: true as const };
+    }
+
+    return {
+      postId: publicPostId,
+      releaseURL: buildTikTokPostUrl(integration.profile, publicPostId, publishId.startsWith('p_')),
+    };
+  }
+
+  async releaseUrl(accessToken: string, releaseId: string) {
+    if (!canReadTikTokVideos(this.scopes)) return undefined;
+
+    const data = await (
+      await this.fetch(
+        'https://open.tiktokapis.com/v2/video/query/?fields=id,share_url',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${accessToken}`,
+          },
+          body: JSON.stringify({
+            filters: {
+              video_ids: [releaseId],
+            },
+          }),
+        }
+      )
+    ).json();
+
+    // share_url carries tracking params (the app's client key among them)
+    return data?.data?.videos?.[0]?.share_url?.split('?')[0] as
+      | string
+      | undefined;
   }
 
   async postAnalytics(
@@ -1348,6 +1577,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
       return result;
     } catch (err) {
+      if (err instanceof RefreshToken || err instanceof Disconnect) throw err;
       console.error('Error fetching TikTok post analytics:', err);
       return [];
     }
@@ -1359,7 +1589,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       textMaxChars: 2000,
       textMaxCharsPremium: null,
       titleMaxChars: 90,
-      mediaKinds: ['text', 'image', 'video', 'photo_carousel'],
+      mediaKinds: ['image', 'video', 'photo_carousel'],
       maxImages: null,
       maxImageBytes: null,
       maxVideoSeconds: null,
@@ -1369,7 +1599,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       flags: [],
       textFormat: 'plain',
       notes:
-        'max_video_post_duration_sec fetched per creator from TikTok creator-info; PHOTO mode supports photo_images carousel; .mp4 routes to video upload, others to PHOTO content (tiktok.provider.ts:461,511,549); allowed extensions enforced by MediaDto ValidUrlExtension (libraries/helpers/src/utils/valid.url.path.ts:11-16)',
+        'Video length depends on the creator account. The shorter side of a photo must be at most 1080px.',
     };
   }
 }
