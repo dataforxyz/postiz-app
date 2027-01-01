@@ -5,6 +5,7 @@ import { readOrFetch } from '@gitroom/helpers/utils/read.or.fetch';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import sharp from 'sharp';
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
+import type { PostAnalyticsStatus } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 
 export type ValidityMedia = {
   path: string;
@@ -65,6 +66,17 @@ export class NotEnoughScopes {
   constructor(
     public message = 'Not enough scopes, when choosing a provider, please add all the scopes'
   ) {}
+}
+
+// Thrown by a provider's postAnalytics when it knows why there is nothing to
+// return. Any other error is reported to callers as "unavailable".
+export class PostAnalyticsError extends Error {
+  constructor(
+    public status: Exclude<PostAnalyticsStatus, 'ok'>,
+    public missingScopes: string[] = []
+  ) {
+    super(`Post analytics: ${status}`);
+  }
 }
 
 function safeStringify(obj: any) {

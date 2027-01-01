@@ -24,7 +24,10 @@ import {
   BadRequestException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { PostsService } from './posts.service';
 
 describe('PostsService', () => {
@@ -411,6 +414,140 @@ describe('PostsService', () => {
       'vid-1',
       30
     );
+  });
+
+  describe('getPostAnalyticsReport', () => {
+    const views = [
+      {
+        label: 'Views',
+        percentageChange: 0,
+        data: [{ total: '1', date: '2026-12-28' }],
+      },
+    ];
+    const postAnalytics = jest.fn();
+    const mockPost = (post = {}, integration = {}) =>
+      postRepository.getPostById.mockResolvedValue({
+        id: 'post-1',
+        releaseId: 'vid-1',
+        integrationId: 'int-1',
+        integration: {
+          id: 'int-1',
+          providerIdentifier: 'youtube',
+          internalId: 'chan-1',
+          token: 'token-A',
+          tokenExpiration: new Date('2100-01-01T00:00:00.000Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+          ...integration,
+        },
+        ...post,
+      });
+    const report = (allowed?: string[]) =>
+      service.getPostAnalyticsReport('org-1', 'post-1', 30, allowed);
+    const empty = (status: string, missingScopes: string[] = []) => ({
+      analytics: [],
+      status,
+      missingScopes,
+    });
+
+    beforeEach(() => {
+      jest.spyOn(console, 'log').mockImplementation(() => undefined);
+      postAnalytics.mockReset().mockResolvedValue(views);
+      refreshIntegrationService.refresh.mockReset();
+      integrationManager.getSocialIntegration.mockReturnValue({
+        postAnalytics,
+      });
+      mockPost();
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('returns analytics with an ok status', async () => {
+      await expect(report()).resolves.toEqual({
+        analytics: views,
+        status: 'ok',
+        missingScopes: [],
+      });
+    });
+
+    it.each([
+      ['not_published', { releaseId: null }, {}],
+      ['unavailable', { releaseId: 'missing' }, {}],
+      ['reconnect_required', { integration: null }, {}],
+      ['reconnect_required', {}, { deletedAt: new Date() }],
+      ['reconnect_required', {}, { refreshNeeded: true }],
+      ['reconnect_required', {}, { inBetweenSteps: true }],
+      ['unavailable', {}, { disabled: true }],
+    ])(
+      'reports %s for post %j and channel %j',
+      async (status, post, channel) => {
+        mockPost(post, channel);
+        await expect(report()).resolves.toEqual(empty(status));
+        expect(postAnalytics).not.toHaveBeenCalled();
+      }
+    );
+
+    it('does not reveal whether a post outside the token channels exists', async () => {
+      mockPost({ releaseId: null });
+      await expect(report(['int-2'])).resolves.toEqual(empty('unavailable'));
+      postRepository.getPostById.mockResolvedValue(null);
+      await expect(report(['int-2'])).resolves.toEqual(empty('unavailable'));
+    });
+
+    it('reports the reason a provider gives, and keeps the plain response an empty array', async () => {
+      postAnalytics.mockRejectedValue(
+        new PostAnalyticsError('missing_permission', ['video.list'])
+      );
+      await expect(report()).resolves.toEqual(
+        empty('missing_permission', ['video.list'])
+      );
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+      expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    });
+
+    it('reports unavailable for empty results, provider errors and unsupported providers', async () => {
+      postAnalytics.mockResolvedValueOnce([]);
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      postAnalytics.mockRejectedValueOnce(new Error('boom'));
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      integrationManager.getSocialIntegration.mockReturnValue({});
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+    });
+
+    it('refreshes a rejected token once before asking for a reconnect', async () => {
+      const rejected = new RefreshToken('youtube', '{}', '');
+      refreshIntegrationService.refresh.mockResolvedValue({
+        accessToken: 'token-B',
+      });
+      postAnalytics.mockRejectedValueOnce(rejected);
+      await expect(report()).resolves.toMatchObject({ status: 'ok' });
+
+      mockPost();
+      postAnalytics.mockRejectedValue(rejected);
+      await expect(report()).resolves.toEqual(empty('reconnect_required'));
+      expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(2);
+
+      mockPost();
+      refreshIntegrationService.refresh.mockResolvedValue(false);
+      await expect(report()).resolves.toEqual(empty('reconnect_required'));
+
+      refreshIntegrationService.refresh.mockRejectedValue(new Error('boom'));
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+    });
+
+    it('keeps the missing marker in the plain response', async () => {
+      mockPost({ releaseId: 'missing' });
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual({ missing: true });
+    });
   });
 
   it('getMissingContent skips unavailable integrations and bounds RefreshToken retry', async () => {
