@@ -41,6 +41,7 @@ const AUTH_MARKERS = [
   'invalid_access_token',
   'invalid access token',
   'invalid oauth access token',
+  'expected oauth 2 access token',
   'expired_access_token',
   'expired access token',
   'invalid_grant',
@@ -69,20 +70,51 @@ const CODE_PATTERNS: Array<{ re: RegExp; code: string }> = [
 // Meta labels nearly every Graph error OAuthException, including media and
 // validation failures. Only these codes concern the login or its permissions:
 // 102/104/190/2500 session or token, 10 and 200-299 missing permission.
-// Matches `"code":190`, `code=190` and `(#190)`.
-const META_AUTH_CODE =
-  /(?:(?<![a-z_])code["']?\s*[:=]\s*["']?|\(#)(?:10|102|104|190|2500|2\d{2})\b/;
+const META_AUTH_CODE = /^(?:10|102|104|190|2500|2\d{2})$/;
+const JSON_CODE = /["']code["']\s*:\s*["']?(\d+)/;
+// `code=190` or `(#190)`, but not `status_code=200` or a URL's `?code=200`.
+const TEXT_CODE = /(?:(?<![a-z_?&-])(?<!status )code\s*[:=]\s*|\(#)(\d+)/;
 
-function isMetaAuthError(blob: string): boolean {
-  // Graph bodies are often nested as JSON strings, so drop escaping first.
-  // Splitting on braces keeps the code tied to its own error object, so a
-  // sibling such as {"code":200} cannot turn a media failure into a login one.
-  return blob
+/** Codes of every OAuthException in a Graph body, including stringified ones. */
+function graphErrorCodes(value: unknown): string[] {
+  if (typeof value === 'string') {
+    if (!/^\s*[{[]/.test(value)) {
+      return [];
+    }
+    try {
+      return graphErrorCodes(JSON.parse(value));
+    } catch {
+      return [];
+    }
+  }
+  if (!value || typeof value !== 'object') {
+    return [];
+  }
+  const { type, code } = value as Record<string, unknown>;
+  const own =
+    String(type).toLowerCase() === 'oauthexception' && code != null
+      ? [String(code)]
+      : [];
+  return own.concat(...Object.values(value).map(graphErrorCodes));
+}
+
+function isMetaAuthError(raw: string): boolean {
+  const codes = graphErrorCodes(raw);
+  if (codes.length) {
+    return codes.some((code) => META_AUTH_CODE.test(code));
+  }
+  // Plain text, or JSON that was prefixed or cut short. Splitting on braces
+  // keeps a sibling object's code from being read as the error's own.
+  return raw
+    .toLowerCase()
     .replace(/\\/g, '')
     .split(/[{}]/)
-    .some(
-      (part) => part.includes('oauthexception') && META_AUTH_CODE.test(part)
-    );
+    .some((part) => {
+      const code = (JSON_CODE.exec(part) || TEXT_CODE.exec(part))?.[1];
+      return (
+        part.includes('oauthexception') && !!code && META_AUTH_CODE.test(code)
+      );
+    });
 }
 
 const NON_OAUTH_PROVIDERS = new Set(['telegram']);
@@ -115,7 +147,7 @@ export function isPlatformOAuthMessage(message: string): boolean {
     return false;
   }
   const blob = flattenMessage(message);
-  if (AUTH_MARKERS.some((m) => blob.includes(m)) || isMetaAuthError(blob)) {
+  if (AUTH_MARKERS.some((m) => blob.includes(m)) || isMetaAuthError(message)) {
     return true;
   }
   return CODE_PATTERNS.some(({ re }) => re.test(message));

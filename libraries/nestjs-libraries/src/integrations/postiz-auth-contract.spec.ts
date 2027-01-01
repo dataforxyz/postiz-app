@@ -144,6 +144,8 @@ describe('postiz-auth-contract', () => {
       "{'error': {'type': 'OAuthException', 'code': 190}}",
       '{"error":{"type":"OAuthException","code":"190"}}',
       'Invalid OAuth access token - Cannot parse access token',
+      '{"error":{"type":"OAuthException","error_data":{"details":"x"},"code":200}}',
+      'Graph failed: {"error":{"type":"OAuthException","code":190}}',
     ])('recognises the login problem in %s', (raw) => {
       expect(isPlatformOAuthMessage(raw)).toBe(true);
     });
@@ -152,6 +154,10 @@ describe('postiz-auth-contract', () => {
       '{"error":{"type":"OAuthException","code":9004},"response":{"code":200}}',
       '{"error":{"type":"OAuthException","code":9004,"status_code":200}}',
       'OAuthException: (#9004) Media could not be fetched',
+      '{"error":{"message":"https://a.example/i?code=200","type":"OAuthException","code":9004}}',
+      '{"error":{"message":"(#200) quoted","type":"OAuthException","code":9004}}',
+      'Graph failed: {"message":"code: 200","type":"OAuthException","code":9004}',
+      'OAuthException: status code: 200, code 9004',
     ])('does not borrow an unrelated code in %s', (raw) => {
       expect(isPlatformOAuthMessage(raw)).toBe(false);
     });
