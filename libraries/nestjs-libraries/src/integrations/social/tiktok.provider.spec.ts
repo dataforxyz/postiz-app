@@ -1,5 +1,8 @@
 import * as timerModule from '@gitroom/helpers/utils/timer';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import {
   buildTikTokPostUrl,
   parseTikTokPublishStatusText,
@@ -360,7 +363,12 @@ describe('TiktokProvider OAuth scopes', () => {
 });
 
 describe('TiktokProvider video ID parsing and follow-up resolution', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+  });
+
   afterEach(() => {
+    process.env = ORIGINAL_ENV;
     jest.restoreAllMocks();
   });
 
@@ -504,9 +512,11 @@ describe('TiktokProvider video ID parsing and follow-up resolution', () => {
           new Response(JSON.stringify({ error: { code } }), { status })
         );
 
-      await expect(
-        new TiktokProvider().postAnalytics('id', 'token', '123', 0)
-      ).rejects.toMatchObject({
+      const error = await new TiktokProvider()
+        .postAnalytics('id', 'token', '123', 0)
+        .catch((err) => err);
+      expect(error).toBeInstanceOf(PostAnalyticsError);
+      expect(error).toMatchObject({
         status: 'missing_permission',
         missingScopes: ['video.list'],
       });

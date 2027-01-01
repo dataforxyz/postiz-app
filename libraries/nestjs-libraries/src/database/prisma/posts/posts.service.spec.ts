@@ -525,6 +525,12 @@ describe('PostsService', () => {
       });
       postAnalytics.mockRejectedValueOnce(rejected);
       await expect(report()).resolves.toMatchObject({ status: 'ok' });
+      expect(postAnalytics).toHaveBeenLastCalledWith(
+        'chan-1',
+        'token-B',
+        'vid-1',
+        30
+      );
 
       mockPost();
       postAnalytics.mockRejectedValue(rejected);

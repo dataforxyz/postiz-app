@@ -662,7 +662,6 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
         ...(await this.videoWatchMetrics(
           youtubeAnalytics(client),
           postId,
-          video.snippet?.publishedAt,
           today
         ))
       );
@@ -678,25 +677,22 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   private async videoWatchMetrics(
     youtubeAnalytics: youtubeAnalytics_v2.Youtubeanalytics,
     videoId: string,
-    publishedAt: string | null | undefined,
     today: string
   ): Promise<AnalyticsData[]> {
-    if (!publishedAt) {
-      return [];
-    }
-
     try {
       const { data } = await youtubeAnalytics.reports.query(
         {
           ids: 'channel==MINE',
-          // Reports use Pacific dates, which can be a day behind publishedAt.
-          startDate: dayjs(publishedAt).subtract(1, 'day').format('YYYY-MM-DD'),
+          // YouTube's founding date. publishedAt would miss views from before
+          // a private or unlisted video was made public.
+          startDate: '2005-02-14',
           endDate: today,
           metrics:
             'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
           filters: `video==${videoId}`,
         },
-        { timeout: 10000 }
+        // Retries would hold back the statistics we already have.
+        { timeout: 10000, retry: false }
       );
 
       const row = data.rows?.[0];
@@ -730,8 +726,8 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
           data: [{ total: String(value), date: today }],
         }));
     } catch (err) {
-      // videos.list just accepted this token, so refreshing it would not help.
-      // Keep the statistics we already have.
+      // Even on a 401: videos.list just accepted this token, and a failed
+      // refresh would disconnect the channel and lose the statistics we have.
       console.error('Error fetching YouTube watch metrics:', err);
       return [];
     }

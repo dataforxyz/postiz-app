@@ -1,7 +1,10 @@
 import 'reflect-metadata';
 
 import { google } from 'googleapis';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { YoutubeProvider } from './youtube.provider';
 
 const EXPECTED_YOUTUBE_SCOPES = [
@@ -77,6 +80,15 @@ describe('YoutubeProvider postAnalytics', () => {
       'video-1',
       7
     );
+    expect(new Set(metrics.map(({ label }) => label)).size).toBe(
+      metrics.length
+    );
+    // The GUI shows averages as percentages, so the duration must not be one.
+    expect(metrics.filter((p) => p.average).map((p) => p.label)).toEqual(
+      metrics
+        .map((p) => p.label)
+        .filter((label) => label === 'Average View Percentage')
+    );
     return Object.fromEntries(
       metrics.map(({ label, data }) => {
         expect(data).toHaveLength(1);
@@ -96,7 +108,6 @@ describe('YoutubeProvider postAnalytics', () => {
       data: {
         items: [
           {
-            snippet: { publishedAt: '2026-12-01T02:00:00Z' },
             statistics: { viewCount: '120', likeCount: '0', commentCount: '3' },
           },
         ],
@@ -119,16 +130,17 @@ describe('YoutubeProvider postAnalytics', () => {
       'Average View Percentage': '104.37',
     });
 
-    const [params] = query.mock.calls[0];
-    expect(params).toMatchObject({
-      ids: 'channel==MINE',
-      filters: 'video==video-1',
-      metrics:
-        'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
-    });
-    expect(params).not.toHaveProperty('dimensions');
-    // Nov 30 in Pacific time, whatever timezone this runs in.
-    expect(params.startDate <= '2026-11-30').toBe(true);
+    expect(query).toHaveBeenCalledWith(
+      {
+        ids: 'channel==MINE',
+        startDate: '2005-02-14',
+        endDate: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        filters: 'video==video-1',
+        metrics:
+          'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
+      },
+      { timeout: 10000, retry: false }
+    );
   });
 
   it.each([
@@ -169,10 +181,13 @@ describe('YoutubeProvider postAnalytics', () => {
     await expect(load()).rejects.toBe(noChannel);
 
     list.mockRejectedValueOnce(googleError(403, 'insufficientPermissions'));
-    await expect(load()).rejects.toMatchObject({
-      status: 'missing_permission',
-      missingScopes: ['https://www.googleapis.com/auth/youtube.readonly'],
-    });
+    await expect(load()).rejects.toEqual(
+      new PostAnalyticsError('missing_permission', [
+        'https://www.googleapis.com/auth/youtube.readonly',
+      ])
+    );
+    list.mockRejectedValueOnce(googleError(403, 'insufficientPermissions'));
+    await expect(load()).rejects.toBeInstanceOf(PostAnalyticsError);
 
     const quota = googleError(403, 'quotaExceeded');
     list.mockRejectedValueOnce(quota);
