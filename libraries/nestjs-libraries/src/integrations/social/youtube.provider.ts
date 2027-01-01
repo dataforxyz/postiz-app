@@ -691,8 +691,9 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
             'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
           filters: `video==${videoId}`,
         },
-        // Retries would hold back the statistics we already have.
-        { timeout: 10000, retry: false }
+        // Retries or a stalled body would hold back the statistics we already
+        // have. The SDK's own timeout restarts when the body begins.
+        { signal: AbortSignal.timeout(10000), retry: false }
       );
 
       const row = data.rows?.[0];

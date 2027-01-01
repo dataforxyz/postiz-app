@@ -139,7 +139,7 @@ describe('YoutubeProvider postAnalytics', () => {
         metrics:
           'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
       },
-      { timeout: 10000, retry: false }
+      { signal: expect.any(AbortSignal), retry: false }
     );
   });
 
@@ -181,13 +181,12 @@ describe('YoutubeProvider postAnalytics', () => {
     await expect(load()).rejects.toBe(noChannel);
 
     list.mockRejectedValueOnce(googleError(403, 'insufficientPermissions'));
-    await expect(load()).rejects.toEqual(
-      new PostAnalyticsError('missing_permission', [
-        'https://www.googleapis.com/auth/youtube.readonly',
-      ])
-    );
-    list.mockRejectedValueOnce(googleError(403, 'insufficientPermissions'));
-    await expect(load()).rejects.toBeInstanceOf(PostAnalyticsError);
+    const noScope = await load().catch((err) => err);
+    expect(noScope).toBeInstanceOf(PostAnalyticsError);
+    expect(noScope).toMatchObject({
+      status: 'missing_permission',
+      missingScopes: ['https://www.googleapis.com/auth/youtube.readonly'],
+    });
 
     const quota = googleError(403, 'quotaExceeded');
     list.mockRejectedValueOnce(quota);
