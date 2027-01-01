@@ -40,6 +40,7 @@ const AUTH_MARKERS = [
   'token has been revoked',
   'invalid_access_token',
   'invalid access token',
+  'invalid oauth access token',
   'expired_access_token',
   'expired access token',
   'invalid_grant',
@@ -67,13 +68,21 @@ const CODE_PATTERNS: Array<{ re: RegExp; code: string }> = [
 
 // Meta labels nearly every Graph error OAuthException, including media and
 // validation failures. Only these codes concern the login or its permissions:
-// 102/190 session or token, 10 and 200-299 missing permission.
-const META_AUTH_CODE = /"code"\s*:\s*(?:10|102|190|2\d{2})\b/;
+// 102/104/190/2500 session or token, 10 and 200-299 missing permission.
+// Matches `"code":190`, `code=190` and `(#190)`.
+const META_AUTH_CODE =
+  /(?:(?<![a-z_])code["']?\s*[:=]\s*["']?|\(#)(?:10|102|104|190|2500|2\d{2})\b/;
 
 function isMetaAuthError(blob: string): boolean {
   // Graph bodies are often nested as JSON strings, so drop escaping first.
-  const unescaped = blob.replace(/\\/g, '');
-  return unescaped.includes('oauthexception') && META_AUTH_CODE.test(unescaped);
+  // Splitting on braces keeps the code tied to its own error object, so a
+  // sibling such as {"code":200} cannot turn a media failure into a login one.
+  return blob
+    .replace(/\\/g, '')
+    .split(/[{}]/)
+    .some(
+      (part) => part.includes('oauthexception') && META_AUTH_CODE.test(part)
+    );
 }
 
 const NON_OAUTH_PROVIDERS = new Set(['telegram']);

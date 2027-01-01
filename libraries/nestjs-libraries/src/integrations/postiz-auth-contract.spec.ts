@@ -129,7 +129,7 @@ describe('postiz-auth-contract', () => {
       expect(enrichPostErrorField(raw, 'int-1')).toBe(raw);
     });
 
-    it.each([10, 102, 190, 200, 299])(
+    it.each([10, 102, 104, 190, 200, 299, 2500])(
       'treats code %i as a login problem',
       (code) => {
         expect(
@@ -137,5 +137,23 @@ describe('postiz-auth-contract', () => {
         ).toBe(true);
       }
     );
+
+    it.each([
+      'OAuthException: code=190',
+      'OAuthException: (#200) Requires permission to publish',
+      "{'error': {'type': 'OAuthException', 'code': 190}}",
+      '{"error":{"type":"OAuthException","code":"190"}}',
+      'Invalid OAuth access token - Cannot parse access token',
+    ])('recognises the login problem in %s', (raw) => {
+      expect(isPlatformOAuthMessage(raw)).toBe(true);
+    });
+
+    it.each([
+      '{"error":{"type":"OAuthException","code":9004},"response":{"code":200}}',
+      '{"error":{"type":"OAuthException","code":9004,"status_code":200}}',
+      'OAuthException: (#9004) Media could not be fetched',
+    ])('does not borrow an unrelated code in %s', (raw) => {
+      expect(isPlatformOAuthMessage(raw)).toBe(false);
+    });
   });
 });
