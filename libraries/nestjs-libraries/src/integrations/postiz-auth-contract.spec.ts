@@ -107,4 +107,35 @@ describe('postiz-auth-contract', () => {
     expect(standalone.status).toBe('expiring_soon');
     expect(standalone.token_expires_at).not.toBeNull();
   });
+
+  describe('Meta OAuthException', () => {
+    // Postiz stores the Graph body as a JSON string inside the failure details.
+    const stored = (error: Record<string, unknown>) =>
+      JSON.stringify({
+        cause: {
+          type: 'bad_body',
+          details: [{ json: JSON.stringify({ error }) }],
+        },
+      });
+
+    it('leaves a media fetch failure as a plain post error', () => {
+      const raw = stored({
+        message: 'Only photo or video can be accepted as media type.',
+        code: 9004,
+        type: 'OAuthException',
+        error_subcode: 2207052,
+      });
+      expect(isPlatformOAuthMessage(raw)).toBe(false);
+      expect(enrichPostErrorField(raw, 'int-1')).toBe(raw);
+    });
+
+    it.each([10, 102, 190, 200, 299])(
+      'treats code %i as a login problem',
+      (code) => {
+        expect(
+          isPlatformOAuthMessage(stored({ code, type: 'OAuthException' }))
+        ).toBe(true);
+      }
+    );
+  });
 });

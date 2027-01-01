@@ -47,7 +47,6 @@ const AUTH_MARKERS = [
   'session has been invalidated',
   'refresh_token',
   '"type":"refresh_token"',
-  'oauthexception',
   're-authorize',
   'reauthorize',
   'login expired',
@@ -65,6 +64,17 @@ const CODE_PATTERNS: Array<{ re: RegExp; code: string }> = [
   { re: /"error_subcode"\s*:\s*463\b/, code: 'META_TOKEN_EXPIRED' },
   { re: /\berror_code["']?\s*[:=]\s*190\b/, code: 'META_OAUTH_190' },
 ];
+
+// Meta labels nearly every Graph error OAuthException, including media and
+// validation failures. Only these codes concern the login or its permissions:
+// 102/190 session or token, 10 and 200-299 missing permission.
+const META_AUTH_CODE = /"code"\s*:\s*(?:10|102|190|2\d{2})\b/;
+
+function isMetaAuthError(blob: string): boolean {
+  // Graph bodies are often nested as JSON strings, so drop escaping first.
+  const unescaped = blob.replace(/\\/g, '');
+  return unescaped.includes('oauthexception') && META_AUTH_CODE.test(unescaped);
+}
 
 const NON_OAUTH_PROVIDERS = new Set(['telegram']);
 
@@ -96,7 +106,7 @@ export function isPlatformOAuthMessage(message: string): boolean {
     return false;
   }
   const blob = flattenMessage(message);
-  if (AUTH_MARKERS.some((m) => blob.includes(m))) {
+  if (AUTH_MARKERS.some((m) => blob.includes(m)) || isMetaAuthError(blob)) {
     return true;
   }
   return CODE_PATTERNS.some(({ re }) => re.test(message));
