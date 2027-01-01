@@ -613,6 +613,7 @@
   "billing_action": "Acción",
   "billing_invoice": "Factura",
   "billing_status_paid": "Pagada",
+  "billing_status_paid_with_credit": "Pagada con saldo a favor",
   "billing_status_open": "Pendiente",
   "billing_status_failed": "Fallida",
   "billing_status_void": "Anulada",
@@ -937,6 +938,8 @@
   "label_description": "Descripción",
   "youtube_description_is_post_text": "El texto de tu publicación es la descripción del video. Edítalo en el editor.",
   "refund_charges_failed": "No se pudo reembolsar los cargos seleccionados",
+  "account_credit": "Saldo a favor de la cuenta",
+  "account_credit_refund_notice": "Un reembolso no elimina este saldo a favor. Si reembolsas el pago que lo generó, elimina también el saldo a favor en Stripe; de lo contrario, el cliente recibirá el dinero dos veces.",
   "disputed": "En disputa",
   "charge_disputed_no_refund": "Este cargo fue disputado y, por lo tanto, no puede ser reembolsado",
   "billing_discount_modal_still_active": "Tu suscripción sigue activa. Elige una de las opciones a continuación para continuar.",
@@ -1201,5 +1204,13 @@
   "not_now": "Ahora no",
   "channel_reconnected_enable": "El canal está desactivado. ¿Quieres activarlo ahora?",
   "channel_reconnected_limit": "El canal sigue desactivado porque has alcanzado el límite de canales de tu plan. Para activarlo, desactiva otro canal o cambia a un plan superior.",
-  "channel_enable_failed": "No se pudo activar el canal"
+  "channel_enable_failed": "No se pudo activar el canal",
+  "deleted": "eliminado",
+  "purge_data": "Purgar datos",
+  "purge_data_title": "¿Purgar los datos?",
+  "purge_data_confirm": "Esta acción elimina los archivos y los métodos de pago guardados de esta cuenta eliminada y sustituye todos los demás datos que tenía almacenados por valores aleatorios. Esta acción no se puede deshacer.",
+  "yes_purge_data": "Sí, purgar los datos",
+  "could_not_start_purge": "No se pudo iniciar la purga",
+  "purge_started": "La purga se ha iniciado y se ejecuta en segundo plano",
+  "purge_safety_nets": "Reemplaza también los identificadores ofuscados de canales y páginas que conservamos como medida de seguridad. Así, los canales podrán conectarse en un nuevo período de prueba y las personas que respondieron STOP podrán volver a recibir mensajes automatizados, incluso de otras cuentas que usen la misma página. Solo para solicitudes relacionadas con el RGPD que lo requieran."
 }

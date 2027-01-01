@@ -135,9 +135,145 @@ describe.each([
   });
 });
 
+describe('Facebook Page videos', () => {
+  const media = {
+    type: 'video' as const,
+    path: 'https://example.org/movie.mp4',
+    thumbnail: 'https://example.org/cover.jpg',
+  };
+  const fields = {
+    file_url: media.path,
+    title: 'Title',
+    description: 'Caption',
+    published: true,
+  };
+  const publish = (provider: FacebookProvider) =>
+    provider.postPending(
+      'page',
+      'a+b&c',
+      [
+        {
+          id: 'local',
+          message: fields.description,
+          media: [media],
+          settings: { title: fields.title },
+        },
+      ],
+      {} as Integration
+    );
+
+  let provider: FacebookProvider;
+  beforeEach(() => {
+    provider = new FacebookProvider();
+    jest
+      .spyOn(provider as any, 'readOrFetch')
+      .mockResolvedValue(Buffer.from('thumbnail'));
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  it('sends thumbnail bytes and the video fields in one multipart submission', async () => {
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(Response.json({ id: 'video' }));
+    await expect(publish(provider)).resolves.toMatchObject([
+      {
+        postId: 'video',
+        releaseURL: 'https://www.facebook.com/reel/video',
+        status: 'success',
+      },
+    ]);
+    expect(paths(request.mock.calls)).toEqual([graph + '/page/videos']);
+    const [[url, init]] = request.mock.calls;
+    expect(new URL(String(url)).searchParams.get('access_token')).toBe('a+b&c');
+    expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+    const form = init?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    expect(await (form.get('thumb') as Blob).text()).toBe('thumbnail');
+    for (const [field, value] of Object.entries(fields)) {
+      expect(form.get(field)).toBe(String(value));
+    }
+  });
+
+  it('sends one JSON request if the optional cover cannot be read', async () => {
+    jest
+      .spyOn(provider as any, 'readOrFetch')
+      .mockRejectedValueOnce(new Error('file gone'));
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(Response.json({ id: 'video' }));
+    await publish(provider);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual(fields);
+  });
+
+  it('retries without the thumbnail only when Meta rejects the image', async () => {
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { message: 'Invalid image file' } },
+          { status: 400 }
+        )
+      )
+      .mockResolvedValueOnce(Response.json({ id: 'video' }));
+    await publish(provider);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][1]?.body).toBeInstanceOf(FormData);
+    expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual(fields);
+  });
+
+  it('preserves token error handling without a thumbnail retry', async () => {
+    const request = jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(
+        Response.json(
+          { error: { code: 190, message: 'Invalid image file' } },
+          { status: 400 }
+        )
+      );
+    await expect(publish(provider)).rejects.toMatchObject({
+      type: 'refresh_token',
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, 200, 408, 500])(
+    'never resends an unconfirmed video (status %i)',
+    async (status) => {
+      const request = jest.mocked(global.fetch);
+      if (status) {
+        request.mockResolvedValueOnce(
+          Response.json(
+            { error: { message: 'Invalid image file' } },
+            { status }
+          )
+        );
+      } else request.mockRejectedValueOnce(new Error('response lost'));
+      await expect(publish(provider)).rejects.toMatchObject({
+        type: 'bad_body',
+        nonRetryable: true,
+        details: [{ identifier: 'facebook', unconfirmed: true }],
+      });
+      expect(request).toHaveBeenCalledTimes(1);
+    }
+  );
+});
+
 describe('Instagram account selection', () => {
   const pageId = '9912345678901234567';
   const id = '17841234567890123';
+
+  it('logs error codes only when the picker has no accounts', async () => {
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const error = { code: 190, error_subcode: 463, message: 'private detail' };
+    jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(Response.json({ error }))
+      .mockResolvedValueOnce(Response.json({ data: [] }));
+    await expect(new InstagramProvider().pages('test')).resolves.toEqual([]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('"code":190'));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private detail');
+  });
 
   function mockManagedAccount(page: Record<string, unknown>) {
     return jest

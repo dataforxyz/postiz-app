@@ -5,6 +5,7 @@ import {
   PendingCheckResponse,
   PostDetails,
   PostResponse,
+  ProviderFeature,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration } from '@prisma/client';
@@ -22,13 +23,14 @@ import {
   rangeReadFailure,
   stripQuery,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
-import * as process from 'node:process';
 import dayjs from 'dayjs';
-import { createReadStream, statSync } from 'fs';
+import { statSync } from 'fs';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
+
+const COMMENT_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl';
 
 const clientAndYoutube = () => {
   const client = new google.auth.OAuth2({
@@ -60,7 +62,10 @@ const clientAndYoutube = () => {
 
 @Rules(
   [
-    'YouTube must have on video attachment, it cannot be empty.',
+    'YouTube requires one video attachment.',
+    process.env.ENABLE_YOUTUBE_COMMENTS === 'true'
+      ? 'Comments can only contain text and cannot be added to private or made for kids videos. Reconnect older channels to grant permission.'
+      : 'YouTube comments are disabled on this instance.',
     'If the video was made or altered with AI, ask the user if they want to mark it as AI, and set made_with_ai to true only when they say yes. YouTube asks for it only when the content looks realistic, not for animation or clearly unrealistic content.',
   ].join(' ')
 )
@@ -72,6 +77,20 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   // The Analytics API has no lookback limit, so the previous period loads too
   analyticsPreviousPeriod = true;
   dto = YoutubeSettingsDto;
+  private readonly commentsEnabled =
+    process.env.ENABLE_YOUTUBE_COMMENTS === 'true';
+  features: ProviderFeature[] = this.commentsEnabled
+    ? [
+        {
+          key: 'youtube-comments',
+          title: 'Comments on videos',
+          description:
+            'Reconnect this YouTube channel to post comments under its videos.',
+          scopes: [COMMENT_SCOPE],
+          pages: ['calendar'],
+        },
+      ]
+    : [];
   scopes = [
     'https://www.googleapis.com/auth/userinfo.profile',
     'https://www.googleapis.com/auth/userinfo.email',
@@ -86,7 +105,8 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   }
 
   override async checkValidity(
-    items: Array<ValidityMedia[]>
+    items: Array<ValidityMedia[]>,
+    settings?: Partial<YoutubeSettingsDto>
   ): Promise<string | true> {
     const [firstItems] = items ?? [];
     if (items?.[0]?.length !== 1) {
@@ -94,6 +114,17 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
     }
     if ((firstItems?.[0]?.path?.indexOf?.('mp4') ?? -1) === -1) {
       return 'Item must be a video';
+    }
+    if (this.commentsEnabled && items.length > 1) {
+      if (items.slice(1).some((media) => media.length)) {
+        return 'YouTube comments can only contain text.';
+      }
+      if (
+        settings?.type === 'private' ||
+        settings?.selfDeclaredMadeForKids === 'yes'
+      ) {
+        return 'YouTube does not allow comments on private or made for kids videos.';
+      }
     }
     return true;
   }
@@ -242,6 +273,25 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       };
     }
 
+    if (body.includes('mfkWrite')) {
+      return {
+        type: 'bad-body',
+        value:
+          'Your video was published, but YouTube does not allow comments on made for kids videos.',
+      };
+    }
+
+    if (
+      body.includes('comment thread could not be created') ||
+      (body.includes('youtube.commentThread') && body.includes('videoNotFound'))
+    ) {
+      return {
+        type: 'bad-body',
+        value:
+          'Your video was published, but YouTube did not allow the comment. Please check that the video is not private and that comments are turned on for it.',
+      };
+    }
+
     if (body.includes('youtubeSignupRequired')) {
       return {
         type: 'bad-body',
@@ -321,7 +371,12 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
         prompt: 'consent',
         state,
         redirect_uri: `${process.env.FRONTEND_URL}/integrations/social/youtube`,
-        scope: this.scopes.slice(0),
+        // Only the existing upload and analytics scopes are required. A user
+        // can decline the extra permission and keep publishing videos.
+        scope: [
+          ...this.scopes,
+          ...this.features.flatMap((feature) => feature.scopes),
+        ],
       }),
       codeVerifier: makeSecureId(11),
       state,
@@ -349,6 +404,7 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
 
     return {
       accessToken: tokens.access_token!,
+      scopes,
       expiresIn: unixTimestamp,
       refreshToken: tokens.refresh_token!,
       id: data.id!,
@@ -537,10 +593,7 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
       return response.body;
     }
 
-    return createReadStream(this.localMediaPath(path, this.identifier), {
-      start,
-      end,
-    });
+    return this.localMediaStream(path, this.identifier, { start, end });
   }
 
   // Asks the upload session for the truth: the created video when the upload
@@ -1040,6 +1093,101 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
 
       pendingData = finalize.pendingData;
     }
+  }
+
+  commentRestriction(integration: Pick<Integration, 'scopes'>) {
+    if (!this.commentsEnabled) {
+      return 'YouTube comments are disabled on this instance.';
+    }
+    try {
+      const scopes = JSON.parse(integration.scopes || 'null');
+      if (Array.isArray(scopes) && scopes.includes(COMMENT_SCOPE)) {
+        return undefined;
+      }
+    } catch {
+      // Older channels may have no usable record of their grants.
+    }
+    return 'Reconnect the YouTube channel to allow comments.';
+  }
+
+  readonly comment = this.commentsEnabled ? this.publishComment : undefined;
+
+  private async publishComment(
+    id: string,
+    postId: string,
+    lastCommentId: string | undefined,
+    accessToken: string,
+    postDetails: PostDetails[],
+    integration: Integration
+  ): Promise<PostResponse[]> {
+    const [commentPost] = postDetails;
+    if (commentPost.media?.length) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'YouTube comments can only contain text.'
+      );
+    }
+    const restriction = this.commentRestriction(integration);
+    if (restriction) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'The video was published. ' + restriction
+      );
+    }
+    const { client, youtube } = clientAndYoutube();
+    client.setCredentials({ access_token: accessToken });
+    const youtubeClient = youtube(client);
+
+    const unconfirmed = () =>
+      this.unconfirmedSubmission(
+        'YouTube did not confirm the comment. Check the video before commenting again.'
+      );
+    let commentId: string | null | undefined;
+    try {
+      const { data } = await youtubeClient.commentThreads.insert(
+        {
+          part: ['snippet'],
+          requestBody: {
+            snippet: {
+              videoId: postId,
+              topLevelComment: {
+                snippet: { textOriginal: commentPost.message },
+              },
+            },
+          },
+        },
+        { retry: false }
+      );
+      commentId = data.id;
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (!status || status === 408 || status >= 500) throw unconfirmed();
+      const reason = this.handleErrors(JSON.stringify(err.response.data || {}));
+      if (status === 401 || reason?.type === 'refresh-token') {
+        throw new RefreshToken(this.identifier, '{}', '{}', reason?.value);
+      }
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        reason?.value ||
+          'The video was published, but YouTube rejected the comment.'
+      );
+    }
+    if (!commentId) throw unconfirmed();
+
+    return [
+      {
+        id: commentPost.id,
+        postId: commentId,
+        releaseURL: `https://www.youtube.com/watch?v=${postId}&lc=${commentId}`,
+        status: 'success',
+      },
+    ];
   }
 
   analyticsDays() {

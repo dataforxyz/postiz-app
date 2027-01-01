@@ -1,4 +1,8 @@
 import type { Integration } from '@prisma/client';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import type { TikTokDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/tiktok.dto';
 import * as timerModule from '@gitroom/helpers/utils/timer';
 import {
@@ -636,6 +640,65 @@ describe('TikTok pending uploads', () => {
     expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
       publish_id: 'v_inbox_file~1',
     });
+  });
+
+  it('logs only the status for a draft still in the inbox', async () => {
+    const provider = new TiktokProvider();
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(provider, 'fetch').mockResolvedValueOnce(
+      jsonResponse({
+        data: { status: 'SEND_TO_USER_INBOX', details: 'private data' },
+      })
+    );
+    await expect(
+      provider.resolveReleaseId(
+        'token',
+        'missing',
+        integration,
+        {},
+        'https://www.tiktok.com/inbox#v_inbox_file~1'
+      )
+    ).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalledWith(
+      'TikTok inbox upload v_inbox_file~1 status: SEND_TO_USER_INBOX'
+    );
+  });
+
+  it('opens local byte ranges before upload and rejects a missing file', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'postiz-tiktok-'));
+    const frontend = 'https://postiz.example';
+    const file = join(directory, 'clip.mp4');
+    const provider = new TiktokProvider();
+    process.env = {
+      ...ORIGINAL_ENV,
+      FRONTEND_URL: frontend,
+      UPLOAD_DIRECTORY: directory,
+    };
+    try {
+      writeFileSync(file, 'abcd');
+      for (const path of [file, frontend + '/uploads/clip.mp4']) {
+        const { body } = await (provider as any).tiktokChunkStream(
+          path,
+          1,
+          2,
+          4
+        );
+        expect(body.pending).toBe(false);
+        await expect(text(body)).resolves.toBe('bc');
+      }
+      await expect(
+        (provider as any).tiktokChunkStream(
+          frontend + '/uploads/missing.mp4',
+          1,
+          2,
+          4
+        )
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(global.fetch).not.toHaveBeenCalled();
+    } finally {
+      process.env = ORIGINAL_ENV;
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('skips status reads for a direct private post after publishing', async () => {

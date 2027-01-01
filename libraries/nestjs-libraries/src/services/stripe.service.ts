@@ -839,35 +839,107 @@ export class StripeService extends PaymentProviderAbstract {
   }
 
   async cancelAllSubscriptions(organizationId: string) {
-    if (!process.env.STRIPE_PUBLISHABLE_KEY) {
-      return;
-    }
     // getOrgById must not filter deletedAt, this can run for an organization
     // that was already soft deleted by an account deletion
     const org = await this._organizationService.getOrgById(organizationId);
     if (!org?.paymentId) {
       return;
     }
-
-    if (org.paymentId.startsWith('cus_')) {
-      const subscriptions = await stripe.subscriptions.list({
-        customer: org.paymentId,
+    // A plan granted locally stores a user ID. Keep the write scoped to
+    // this organization and never send the user ID to Stripe.
+    if (!org.paymentId.startsWith('cus_')) {
+      if (!org.deletedAt) {
+        await this._subscriptionService.deleteSubscriptionByOrgId(
+          organizationId,
+          STRIPE_PROVIDER
+        );
+      }
+      return;
+    }
+    this.requireDeletionBilling();
+    const customer = org.paymentId;
+    try {
+      // Include older pages even when the newest 100 subscriptions are closed.
+      for await (const subscription of stripe.subscriptions.list({
+        customer,
         status: 'all',
         limit: 100,
-      });
-
-      for (const subscription of subscriptions.data.filter(
-        (f) => f.status !== 'canceled'
-      )) {
-        await stripe.subscriptions.cancel(subscription.id);
+      })) {
+        if (
+          subscription.status === 'canceled' ||
+          subscription.status === 'incomplete_expired'
+        ) {
+          continue;
+        }
+        const result = await stripe.subscriptions.cancel(subscription.id);
+        if (result.status !== 'canceled') {
+          throw new Error('Stripe did not confirm subscription cancellation');
+        }
+      }
+      await this.voidUnpaidInvoices(customer);
+    } catch (error) {
+      if (!(await this.confirmDeletedCustomer(customer, error))) {
+        throw error;
       }
     }
-    await this.voidUnpaidInvoices(org.paymentId);
 
-    await this._subscriptionService.deleteSubscription(
-      org.paymentId,
-      STRIPE_PROVIDER
+    // The purge workflow handles deleted rows without triggering a plan
+    // change or starting new work on an already retired organization.
+    if (!org.deletedAt) {
+      await this._subscriptionService.deleteSubscription(
+        customer,
+        STRIPE_PROVIDER
+      );
+    }
+  }
+
+  private async confirmDeletedCustomer(customer: string, error: unknown) {
+    return (
+      (error as { code?: string })?.code === 'resource_missing' &&
+      (await stripe.customers.retrieve(customer)).deleted === true
     );
+  }
+
+  // Deletion needs a confirmed outcome before it can erase the customer ID.
+  private requireDeletionBilling() {
+    if (!process.env.STRIPE_PUBLISHABLE_KEY || !process.env.STRIPE_SECRET_KEY) {
+      throw new Error('Stripe is unavailable for account deletion');
+    }
+  }
+
+  // The customer and its charges stay, for refunds and disputes
+  async removePaymentMethods(organizationId: string) {
+    const org = await this._organizationService.getOrgById(organizationId);
+    if (!org?.paymentId?.startsWith('cus_')) {
+      return;
+    }
+    if (!org.deletedAt) {
+      throw new Error(
+        'Cannot remove payment methods for an active organization'
+      );
+    }
+    this.requireDeletionBilling();
+
+    const customer = org.paymentId;
+    // Detached methods disappear from the list, so reread its first page.
+    for (;;) {
+      const methods = await stripe.paymentMethods
+        .list({ customer, limit: 100 })
+        .catch(async (err) => {
+          if (await this.confirmDeletedCustomer(customer, err)) {
+            return null;
+          }
+          throw err;
+        });
+      if (!methods) return;
+      if (methods.has_more && !methods.data.length) {
+        throw new Error('Incomplete payment method list');
+      }
+      for (const method of methods.data) {
+        await stripe.paymentMethods.detach(method.id);
+      }
+      if (!methods.has_more) return;
+    }
   }
 
   async getCustomerByOrganizationId(organizationId: string) {
@@ -1110,6 +1182,11 @@ export class StripeService extends PaymentProviderAbstract {
               : invoice.status === 'uncollectible' || invoice.attempted
               ? 'failed'
               : 'pending',
+          paidWithCredit:
+            invoice.status === 'paid' &&
+            invoice.total > 0 &&
+            invoice.amount_due === 0 &&
+            invoice.starting_balance < 0,
           downloadUrl: invoice.invoice_pdf || null,
           viewUrl: invoice.hosted_invoice_url || null,
         };
@@ -1883,9 +1960,12 @@ export class StripeService extends PaymentProviderAbstract {
   async getCharges(organizationId: string) {
     const org = await this._organizationService.getOrgById(organizationId);
     if (!org?.paymentId?.startsWith('cus_')) {
-      return [];
+      return { charges: [], credit: 0 };
     }
 
+    const customer = (await stripe.customers.retrieve(
+      org.paymentId
+    )) as Stripe.Customer;
     const charges = await stripe.charges.list({
       customer: org.paymentId,
       limit: 100,
@@ -1932,14 +2012,18 @@ export class StripeService extends PaymentProviderAbstract {
       }
     }
 
-    return chargeList.map((charge) => ({
-      ...charge,
-      disputed: !!disputedMap[charge.id],
-      invoice_pdf:
-        charge.invoice && invoicePdfMap[charge.invoice as string]
-          ? invoicePdfMap[charge.invoice as string]
-          : null,
-    }));
+    return {
+      charges: chargeList.map((charge) => ({
+        ...charge,
+        disputed: !!disputedMap[charge.id],
+        invoice_pdf:
+          charge.invoice && invoicePdfMap[charge.invoice as string]
+            ? invoicePdfMap[charge.invoice as string]
+            : null,
+      })),
+      // Stripe keeps the credit as a negative balance, a refund doesn't change it
+      credit: Math.max(-(customer.balance || 0), 0),
+    };
   }
 
   private async hasUnresolvedDispute(chargeId: string) {

@@ -10,10 +10,11 @@ its first start. Otherwise Prisma stops with `P3005`.
 
 | Database | First action |
 | --- | --- |
-| Empty database | Run `pnpm run prisma-migrate-deploy`. Both migrations run in order. |
+| Empty database | Run `pnpm run prisma-migrate-deploy`. All three migrations run in order. |
 | Existing Juston database with a successful bootstrap in `_prisma_migrations` | Back up and run the read-only preflight below. |
 | Existing Juston database created with `db push` or historical SQL, with no migration history | Back up and run the preflight, then use `--baseline` only if the check reports missing history. |
-| Both migrations already applied | Skip the one-time preflight and verify the release schema below. |
+| December schema upgrade already applied | Check the migration ledger and back up the database. Skip the bootstrap preflight and deploy the remaining domain-list migration. |
+| All three migrations already applied | Skip the one-time preflight and verify the release schema below. |
 
 ## Prepare a populated database
 
@@ -83,6 +84,13 @@ and retires obsolete non-unique indexes. Its DDL runs as one PostgreSQL
 statement. Failure rolls back that statement, but Prisma can record a failed
 attempt. Inspect `_prisma_migrations` and the actual schema before retrying.
 There is no automatic down migration.
+
+`20270101000000_blocked_email_domains` adds an empty `BlockedEmailDomain`
+table with a unique index on the domain. The API checks this table on sign-in
+and during authenticated requests. Apply the migration before starting the
+new API. Review any `BLOCKED_EMAIL_DOMAINS` values before cutover. They now
+apply to existing signed-in users as well as new registrations. Super admins
+retain access so they can maintain the list.
 
 ## Activate workers and plan rollback
 

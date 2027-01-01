@@ -34,6 +34,8 @@ import {
 } from '@gitroom/nestjs-libraries/integrations/automation.decorator';
 import { automationWebhooksEnabled } from '@gitroom/helpers/utils/automations.enabled';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
+import { getSsrfSafeFetch } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
+import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
 import {
   FACEBOOK_GRAPH,
@@ -1037,6 +1039,23 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
     }
   }
 
+  // A thumbnail that can't be read never fails the post
+  private async videoThumbnail(path?: string): Promise<Blob | undefined> {
+    if (!path) {
+      return undefined;
+    }
+
+    try {
+      const bytes = await this.readOrFetch(this.localUploadPath(path) || path);
+      return new Blob([bytes]);
+    } catch {
+      console.warn(
+        'Could not read the Facebook video thumbnail, publishing without it'
+      );
+      return undefined;
+    }
+  }
+
   private async postNonStory(
     id: string,
     accessToken: string,
@@ -1046,31 +1065,82 @@ export class FacebookProvider extends SocialAbstract implements SocialProvider {
 
     let finalId = '';
     let finalUrl = '';
-    if (hasExtension(firstPost?.media?.[0]?.path, 'mp4')) {
-      const {
-        id: videoId,
-        permalink_url,
-        ...all
-      } = await (
-        await this.fetch(
-          `${FACEBOOK_GRAPH}/${id}/videos?access_token=${accessToken}&fields=id,permalink_url`,
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              file_url: firstPost?.media?.[0]?.path!,
-              description: firstPost.message,
-              ...(firstPost?.settings?.title
-                ? { title: firstPost.settings.title }
-                : {}),
-              published: true,
-            }),
-          },
-          'upload mp4'
-        )
-      ).json();
+    const media = firstPost?.media?.[0];
+    if (media && hasExtension(media.path, 'mp4')) {
+      const thumbnail = await this.videoThumbnail(media.thumbnail);
+
+      const fields = {
+        file_url: media.path,
+        description: firstPost.message,
+        ...(firstPost.settings?.title
+          ? { title: firstPost.settings.title }
+          : {}),
+      };
+
+      const unconfirmed = () =>
+        this.unconfirmedSubmission(
+          'Facebook did not confirm the video. Check the Page before posting again.'
+        );
+
+      // Only a definitive rejection is safe to retry. In particular, the
+      // shared fetch helper normally retries 500s, even on a POST.
+      const publishVideo = (thumb?: Blob): Promise<string> =>
+        this.runStreamedUpload(async () => {
+          const form = new FormData();
+          if (thumb) {
+            for (const [key, value] of Object.entries(fields)) {
+              form.append(key, value || '');
+            }
+            form.append('published', 'true');
+            form.append('thumb', thumb, 'thumbnail');
+          }
+
+          setHeartbeatDetails('facebook: publish Page video');
+          const response = await getSsrfSafeFetch()(
+            `${FACEBOOK_GRAPH}/${id}/videos?access_token=${encodeURIComponent(
+              accessToken
+            )}&fields=id,permalink_url`,
+            {
+              method: 'POST',
+              redirect: 'error',
+              ...(thumb
+                ? { body: form }
+                : {
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...fields, published: true }),
+                  }),
+            }
+          ).catch(() => {
+            throw unconfirmed();
+          });
+
+          if (response.status === 408 || response.status >= 500) {
+            await response.body?.cancel().catch(() => {});
+            throw unconfirmed();
+          }
+          if (!response.ok) {
+            const data = await response.text().catch(() => '');
+            const error = parseMetaGraphError(data);
+            if (
+              thumb &&
+              response.status === 400 &&
+              !isMetaTokenExpiredOrRevoked(error) &&
+              /Invalid image file/i.test(error?.message || '')
+            ) {
+              console.warn(
+                'Facebook rejected the video thumbnail, publishing without it'
+              );
+              return publishVideo();
+            }
+            throw { response: { status: response.status, data } };
+          }
+
+          const result = await response.json().catch(() => null);
+          if (!result?.id) throw unconfirmed();
+          return String(result.id);
+        }, this.identifier);
+
+      const videoId = await publishVideo(thumbnail);
 
       finalUrl = 'https://www.facebook.com/reel/' + videoId;
       finalId = videoId;

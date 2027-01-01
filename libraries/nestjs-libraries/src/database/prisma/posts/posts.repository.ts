@@ -1747,7 +1747,11 @@ export class PostsRepository {
   ) {
     // In older runs "missing" stands for any unresolved upload. Even one
     // remaining match might be a different post after the first one resolves.
-    if (!postId || (kind === 'release' && postId === 'missing')) {
+    if (
+      typeof postId !== 'string' ||
+      !postId ||
+      (kind === 'release' && postId === 'missing')
+    ) {
       return [];
     }
     const select = {

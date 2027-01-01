@@ -31,6 +31,7 @@ describe('UsersController account deletion policy', () => {
   const authService = {
     cancelBillingAndDeleteAccount: jest.fn(),
     sendDeletionLink: jest.fn(),
+    purgeDeletedAccount: jest.fn(),
   };
   let controller: UsersController;
 
@@ -63,9 +64,56 @@ describe('UsersController account deletion policy', () => {
     await expect(
       controller.sendDeletionLink(admin, admin.id, {} as any)
     ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      controller.purgeDeletedAccount(admin, admin.id, true, {} as any)
+    ).rejects.toMatchObject({ status: 404 });
+    expect(authService.purgeDeletedAccount).not.toHaveBeenCalled();
     expect(userService.getDeleteAccountInfo).not.toHaveBeenCalled();
     expect(authService.cancelBillingAndDeleteAccount).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['staff', 'member', true, true],
+    ['staff', 'another', true, false],
+    ['member', 'member', true, false],
+    [null, 'member', true, false],
+    ['staff', 'member', false, false],
+  ] as const)(
+    'limits purge to the deleted impersonated target (actor %s, target %s, deleted %s)',
+    async (adminId, id, deleted, allowed) => {
+      const user = {
+        id: 'member',
+        isSuperAdmin: true,
+        email: 'member@example.org',
+        deletedAt: deleted ? new Date() : null,
+      } as any;
+      const req = {
+        cookies: { impersonate: 'membership' },
+        headers: {},
+      } as any;
+      jest
+        .spyOn(controller as any, 'getRequestUserId')
+        .mockReturnValue(adminId);
+      const result = await controller.getSelf(
+        user,
+        { id: 'org', users: [{ role: 'USER' }] } as any,
+        req
+      );
+      expect(result.canPurgeAccount).toBe(deleted && adminId === 'staff');
+      if (deleted) expect(result.canSendDeletionLink).toBe(false);
+      const purge = controller.purgeDeletedAccount(user, id, false, req);
+      if (allowed) {
+        await expect(purge).resolves.toEqual({ success: true });
+        expect(authService.purgeDeletedAccount).toHaveBeenCalledWith(
+          'member',
+          false
+        );
+      } else {
+        await expect(purge).rejects.toMatchObject({ status: 400 });
+        expect(authService.purgeDeletedAccount).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   it.each([
     ['admin', true],

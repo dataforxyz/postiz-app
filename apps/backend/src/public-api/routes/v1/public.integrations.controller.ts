@@ -1252,6 +1252,20 @@ export class PublicIntegrationsController {
       throw new HttpException({ msg: 'Tool not found' }, 404);
     }
 
+    if (
+      this._integrationService.pageNeverSelected(
+        getIntegration,
+        integrationProvider
+      )
+    ) {
+      throw new HttpException(
+        {
+          msg: 'The connection of this channel was not finished. Please finish connecting it and select the page or account to post to, then try again.',
+        },
+        400
+      );
+    }
+
     let refreshed = false;
     while (true) {
       try {
@@ -1289,6 +1303,15 @@ export class PublicIntegrationsController {
           }
           continue;
         }
+        const status = (err as { status?: unknown })?.status;
+        console.error('Public API integration-trigger failed:', {
+          integration: getIntegration.id,
+          provider: integrationProvider.identifier,
+          methodName: body.methodName,
+          // Provider payloads and error messages can include credentials.
+          error: err instanceof Error ? err.name : 'UnknownError',
+          status: typeof status === 'number' ? status : undefined,
+        });
         throw new HttpException({ msg: 'Unexpected error' }, 500);
       }
     }

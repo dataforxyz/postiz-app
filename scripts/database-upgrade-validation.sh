@@ -8,6 +8,7 @@ export CHECKPOINT_DISABLE=1 PRISMA_HIDE_UPDATE_MESSAGE=1
 schema=libraries/nestjs-libraries/src/database/prisma/schema.prisma
 bootstrap=20260313_add_scoped_api_tokens
 upgrade=20261231000000_upstream_schema_upgrade
+blocked_domains=20270101000000_blocked_email_domains
 fork=d603417fdbf0df18c35568feecea14b39a3b6349
 tmp="$(mktemp -d)"
 container=
@@ -77,7 +78,7 @@ deploy_twice() {
   deploy "$db"
   before="$(ledger "$db")"
   applied="$(sql "$db" -c 'SELECT migration_name FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY migration_name')"
-  [[ $applied == "$bootstrap"$'\n'"$upgrade" ]] || { echo "Unexpected ledger on $db" >&2; exit 1; }
+  [[ $applied == "$bootstrap"$'\n'"$upgrade"$'\n'"$blocked_domains" ]] || { echo "Unexpected ledger on $db" >&2; exit 1; }
   deploy "$db"
   after="$(ledger "$db")"
   [[ $before == "$after" ]] || { echo "Repeat deploy changed the ledger on $db" >&2; exit 1; }

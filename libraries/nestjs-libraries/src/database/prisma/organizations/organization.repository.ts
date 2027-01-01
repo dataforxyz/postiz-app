@@ -1,9 +1,13 @@
 import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/prisma.service';
 import { Role, ShortLinkPreference, SubscriptionTier } from '@prisma/client';
 import { Injectable } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { AuthService } from '@gitroom/helpers/auth/auth.service';
 import { CreateOrgUserDto } from '@gitroom/nestjs-libraries/dtos/auth/create.org.user.dto';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import {
+  DELETED_DATE,
+  makeId,
+} from '@gitroom/nestjs-libraries/services/make.is';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 
 @Injectable()
@@ -112,6 +116,7 @@ export class OrganizationRepository {
     return this._userOrg.model.userOrganization.findFirst({
       where: {
         id,
+        ...this.impersonationFilter(),
       },
       select: {
         user: true,
@@ -138,9 +143,20 @@ export class OrganizationRepository {
     });
   }
 
+  private impersonationFilter() {
+    return process.env.ENABLE_SELF_SERVICE_ACCOUNT_DELETION === 'true'
+      ? {}
+      : { user: { deletedAt: null }, organization: { deletedAt: null } };
+  }
+
   getImpersonateUser(name: string) {
+    // the older deleted accounts have a hashed email and name
+    const hash = (value: string) =>
+      createHash('md5').update(value).digest('hex');
+
     return this._userOrg.model.userOrganization.findMany({
       where: {
+        ...this.impersonationFilter(),
         OR: [
           {
             organizationId: {
@@ -198,6 +214,21 @@ export class OrganizationRepository {
                   id: {
                     contains: name,
                   },
+                },
+                {
+                  deletedAt: { not: null },
+                  OR: [
+                    {
+                      email: {
+                        startsWith: `deleted_${hash(
+                          name.trim().toLowerCase()
+                        )}_`,
+                      },
+                    },
+                    {
+                      name: hash(name.trim()),
+                    },
+                  ],
                 },
               ],
             },
@@ -699,17 +730,6 @@ export class OrganizationRepository {
     });
   }
 
-  deleteOrganization(orgId: string) {
-    return this._organization.model.organization.update({
-      where: {
-        id: orgId,
-      },
-      data: {
-        deletedAt: new Date(),
-      },
-    });
-  }
-
   updateTeamMemberRole(orgId: string, userId: string, role: 'USER' | 'ADMIN') {
     return this._userOrg.model.userOrganization.update({
       where: {
@@ -737,6 +757,27 @@ export class OrganizationRepository {
       data: {
         revokedAt: new Date(),
       },
+    });
+  }
+
+  // The role is overwritten too, the date tells when that already happened
+  getDeletedOrgsOfAccount(userId: string) {
+    return this._organization.model.organization.findMany({
+      where: {
+        deletedAt: { not: null },
+        users: {
+          some: { userId, user: { deletedAt: { not: null } } },
+          none: { userId: { not: userId }, role: Role.SUPERADMIN },
+        },
+        OR: [
+          { users: { some: { userId, role: Role.SUPERADMIN } } },
+          {
+            createdAt: DELETED_DATE,
+            users: { none: { userId: { not: userId } } },
+          },
+        ],
+      },
+      select: { id: true },
     });
   }
 
@@ -810,6 +851,9 @@ export class OrganizationRepository {
       },
       data: {
         shortlink,
+      },
+      select: {
+        shortlink: true,
       },
     });
   }

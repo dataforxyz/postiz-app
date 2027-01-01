@@ -38,6 +38,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           mainUrl={process.env.MAIN_URL || ''}
           mcpUrl={process.env.MCP_URL}
           dub={false}
+          youtubeCommentsEnabled={process.env.ENABLE_YOUTUBE_COMMENTS === 'true'}
           facebookPixel=""
           xPixel=""
           xPixelEvents=""

@@ -613,6 +613,7 @@
   "billing_action": "Aktion",
   "billing_invoice": "Rechnung",
   "billing_status_paid": "Bezahlt",
+  "billing_status_paid_with_credit": "Mit Guthaben bezahlt",
   "billing_status_open": "Ausstehend",
   "billing_status_failed": "Fehlgeschlagen",
   "billing_status_void": "Storniert",
@@ -937,6 +938,8 @@
   "label_description": "Beschreibung",
   "youtube_description_is_post_text": "Der Text Ihres Beitrags ist die Videobeschreibung. Bearbeiten Sie ihn im Editor.",
   "refund_charges_failed": "Die ausgewählten Beträge konnten nicht erstattet werden",
+  "account_credit": "Kontoguthaben",
+  "account_credit_refund_notice": "Eine Rückerstattung entfernt dieses Guthaben nicht. Wenn du die Zahlung zurückerstattest, aus der das Guthaben stammt, entferne das Guthaben auch in Stripe. Andernfalls erhält der Kunde den Betrag doppelt.",
   "disputed": "Angefochten",
   "charge_disputed_no_refund": "Dieser Betrag wurde angefochten und kann daher nicht erstattet werden",
   "billing_discount_modal_still_active": "Ihr Abonnement ist weiterhin aktiv. Wählen Sie unten eine der Optionen, um fortzufahren.",
@@ -1201,5 +1204,13 @@
   "not_now": "Nicht jetzt",
   "channel_reconnected_enable": "Der Kanal ist derzeit deaktiviert. Möchtest du ihn jetzt aktivieren?",
   "channel_reconnected_limit": "Der Kanal bleibt deaktiviert, weil die maximale Anzahl an Kanälen in deinem Tarif erreicht ist. Um ihn zu aktivieren, deaktiviere einen anderen Kanal oder wechsle zu einem höheren Tarif.",
-  "channel_enable_failed": "Der Kanal konnte nicht aktiviert werden"
+  "channel_enable_failed": "Der Kanal konnte nicht aktiviert werden",
+  "deleted": "gelöscht",
+  "purge_data": "Daten endgültig löschen",
+  "purge_data_title": "Daten endgültig löschen?",
+  "purge_data_confirm": "Dadurch werden die Dateien und die gespeicherten Zahlungsmethoden dieses bereits gelöschten Kontos gelöscht. Alle anderen darin gespeicherten Daten werden durch Zufallswerte ersetzt. Dieser Vorgang kann nicht rückgängig gemacht werden.",
+  "yes_purge_data": "Ja, Daten endgültig löschen",
+  "could_not_start_purge": "Die endgültige Löschung konnte nicht gestartet werden.",
+  "purge_started": "Die endgültige Löschung wurde gestartet und läuft im Hintergrund.",
+  "purge_safety_nets": "Ersetze auch die unkenntlich gemachten Kanal- und Seiten-IDs, die wir als Absicherung speichern. Die Kanäle können dann in einer neuen Testphase erneut verbunden werden. Personen, die mit STOP geantwortet haben, können wieder automatisierte Nachrichten erhalten, auch von anderen Konten, die dieselbe Seite nutzen. Nur bei DSGVO-Anfragen, für die dies erforderlich ist."
 }

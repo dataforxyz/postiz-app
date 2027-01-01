@@ -48,7 +48,132 @@ jest.mock('@temporalio/activity', () => ({
 }));
 
 import { webhookTransport } from '@gitroom/nestjs-libraries/dtos/webhooks/webhook.transport';
+import { YoutubeProvider } from '@gitroom/nestjs-libraries/integrations/social/youtube.provider';
 import { PostActivity } from './post.activity';
+
+describe('PostActivity queued comments', () => {
+  const originalEnv = process.env;
+  const grant = JSON.stringify([
+    'https://www.googleapis.com/auth/youtube.force-ssl',
+  ]);
+
+  afterEach(() => {
+    process.env = originalEnv;
+    jest.dontMock('@temporalio/workflow');
+    jest.clearAllMocks();
+  });
+
+  it.each([
+    ['false', grant, 0],
+    ['true', null, 0],
+    ['true', 'invalid', 0],
+    ['true', '["https://www.googleapis.com/auth/youtube.upload"]', 0],
+    ['true', grant, 1],
+  ] as const)(
+    'delivers the V113 root webhook with comments enabled=%s and scopes=%s',
+    async (enabled, scopes, expectedComments) => {
+      process.env = { ...originalEnv, ENABLE_YOUTUBE_COMMENTS: enabled };
+      const provider = new YoutubeProvider();
+      const integration = {
+        id: 'channel',
+        organizationId: 'org',
+        providerIdentifier: 'youtube',
+        scopes,
+      };
+      const root = {
+        id: 'root',
+        organizationId: 'org',
+        publishDate: '2025-01-01T00:00:00Z',
+        state: 'QUEUE',
+        settings: '{}',
+        integration,
+      };
+      const published = [{ id: root.id, state: 'PUBLISHED' }];
+      const posts = {
+        waitForScheduleChange: jest.fn(),
+        getPostsRecursively: jest
+          .fn()
+          .mockResolvedValue([root, { id: 'reply', parentPostId: root.id }]),
+        getPostByForWebhookId: jest.fn().mockResolvedValue(published),
+      };
+      const url = 'https://juston.example/hook';
+      const activity = new PostActivity(
+        posts as any,
+        {} as any,
+        { getSocialIntegration: () => provider } as any,
+        {} as any,
+        {} as any,
+        {
+          getWebhooksForDelivery: async () => [{ url, integrations: [] }],
+        } as any,
+        {} as any,
+        { getSubscription: async () => ({}) } as any
+      );
+
+      // Exercise the deployed workflow's decision and callback sequence
+      // without a Temporal server or any provider requests.
+      const activities = {
+        getPost: async () => root,
+        getPostsList: activity.getPostsList.bind(activity),
+        isCommentable: activity.isCommentable.bind(activity),
+        sendWebhooks: activity.sendWebhooks.bind(activity),
+        postSocialPending: jest
+          .fn()
+          .mockResolvedValue([
+            { status: 'success', postId: 'video', releaseURL: 'video-url' },
+          ]),
+        postComment: jest
+          .fn()
+          .mockResolvedValue([
+            { status: 'success', postId: 'comment', releaseURL: 'reply-url' },
+          ]),
+        updatePost: jest.fn(),
+        changeState: jest.fn(),
+        inAppNotification: jest.fn(),
+        internalPlugs: async () => [],
+        globalPlugs: async () => [],
+      };
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('@temporalio/workflow', () => ({
+          ...jest.requireActual('@temporalio/common'),
+          proxyActivities: () => activities,
+          defineSignal: (name: string) => name,
+          setHandler: jest.fn(),
+          sleep: jest.fn(),
+        }));
+        const { postWorkflowV113 } = await import(
+          '../workflows/post-workflows/post.workflow.v1.1.3'
+        );
+        await postWorkflowV113({
+          taskQueue: 'youtube',
+          postId: root.id,
+          organizationId: root.organizationId,
+        });
+      });
+      expect(posts.getPostsRecursively).toHaveBeenCalledWith(
+        'root',
+        true,
+        'org'
+      );
+      expect(activities.postSocialPending).toHaveBeenCalledTimes(1);
+      expect(activities.postComment).toHaveBeenCalledTimes(expectedComments);
+      expect(activities.updatePost).toHaveBeenCalledWith(
+        'root',
+        'video',
+        'video-url'
+      );
+      expect(activities.changeState).not.toHaveBeenCalled();
+      expect(posts.getPostByForWebhookId).toHaveBeenCalledWith(
+        'root',
+        'channel',
+        'org',
+        'internal'
+      );
+      expect(webhookTransport.sendJson).toHaveBeenCalledTimes(1);
+      expect(webhookTransport.sendJson).toHaveBeenCalledWith(url, published);
+    }
+  );
+});
 
 describe('PostActivity missing post sweep', () => {
   it('rechecks queued rows before signalling the current workflow version', async () => {

@@ -613,6 +613,7 @@
   "billing_action": "Hành động",
   "billing_invoice": "Hóa đơn",
   "billing_status_paid": "Đã thanh toán",
+  "billing_status_paid_with_credit": "Đã thanh toán bằng số dư có",
   "billing_status_open": "Đang chờ",
   "billing_status_failed": "Thất bại",
   "billing_status_void": "Đã hủy",
@@ -937,6 +938,8 @@
   "label_description": "Mô tả",
   "youtube_description_is_post_text": "Nội dung bài đăng của bạn là mô tả video. Hãy chỉnh sửa trong trình soạn thảo.",
   "refund_charges_failed": "Không thể hoàn tiền các khoản phí đã chọn",
+  "account_credit": "Số dư có trong tài khoản",
+  "account_credit_refund_notice": "Việc hoàn tiền không xóa khoản số dư có này. Nếu bạn hoàn lại khoản thanh toán đã tạo ra số dư có này, hãy xóa khoản số dư có đó trong Stripe để tránh việc khách hàng nhận tiền hai lần.",
   "disputed": "Đang tranh chấp",
   "charge_disputed_no_refund": "Khoản phí này đang bị tranh chấp nên không thể hoàn tiền",
   "billing_discount_modal_still_active": "Gói đăng ký của bạn vẫn còn hiệu lực. Vui lòng chọn một trong các tùy chọn bên dưới để tiếp tục.",
@@ -1201,5 +1204,13 @@
   "not_now": "Để sau",
   "channel_reconnected_enable": "Kênh hiện đang tắt. Bạn có muốn bật ngay không?",
   "channel_reconnected_limit": "Kênh vẫn đang tắt vì bạn đã đạt đến giới hạn số lượng kênh của gói hiện tại. Để bật kênh này, hãy tắt một kênh khác hoặc nâng cấp gói của bạn.",
-  "channel_enable_failed": "Không thể bật kênh"
+  "channel_enable_failed": "Không thể bật kênh",
+  "deleted": "đã xóa",
+  "purge_data": "Xóa vĩnh viễn dữ liệu",
+  "purge_data_title": "Xóa vĩnh viễn dữ liệu?",
+  "purge_data_confirm": "Thao tác này sẽ xóa các tệp và phương thức thanh toán đã lưu của tài khoản đã bị xóa này, đồng thời thay thế toàn bộ dữ liệu còn lại mà tài khoản đã lưu bằng các giá trị ngẫu nhiên. Không thể hoàn tác thao tác này.",
+  "yes_purge_data": "Có, xóa vĩnh viễn dữ liệu",
+  "could_not_start_purge": "Không thể bắt đầu xóa vĩnh viễn dữ liệu",
+  "purge_started": "Quá trình xóa vĩnh viễn dữ liệu đã bắt đầu và đang chạy trong nền",
+  "purge_safety_nets": "Đồng thời thay thế các ID kênh và trang đã được xáo trộn mà chúng tôi lưu giữ như một biện pháp bảo vệ dự phòng. Sau đó, các kênh có thể được kết nối trong một đợt dùng thử mới, và những người đã trả lời STOP có thể nhận lại tin nhắn tự động, kể cả từ các tài khoản khác sử dụng cùng một trang. Chỉ thực hiện việc này đối với những yêu cầu theo GDPR cần đến biện pháp này."
 }

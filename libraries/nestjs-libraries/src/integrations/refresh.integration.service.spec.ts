@@ -415,6 +415,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         expect(integrationService.needsPageSelection(login, provider)).toBe(
           true
         );
+        expect(integrationService.pageNeverSelected(login, provider)).toBe(
+          true
+        );
         await expect(refreshService.refresh(login)).resolves.toBe(false);
         expect(refresh).not.toHaveBeenCalled();
         await expect(
@@ -434,6 +437,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           expect(
             integrationService.needsPageSelection(complete, provider)
           ).toBe(false);
+          expect(integrationService.pageNeverSelected(complete, provider)).toBe(
+            false
+          );
           await expect(
             refreshService.refreshForPageSelection(complete)
           ).resolves.toBe(false);
@@ -441,6 +447,22 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         expect(refresh).toHaveBeenCalledTimes(1);
       }
     );
+
+    it('distinguishes a stale picker flag from a Facebook login without a Page', () => {
+      const provider = new FacebookProvider();
+      const login = makeIntegration({
+        providerIdentifier: 'facebook',
+        inBetweenSteps: true,
+      });
+      expect(integrationService.pageNeverSelected(login, provider)).toBe(true);
+      const selected = { ...login, internalId: 'page' };
+      expect(integrationService.pageNeverSelected(selected, provider)).toBe(
+        false
+      );
+      expect(integrationService.needsPageSelection(selected, provider)).toBe(
+        true
+      );
+    });
 
     it('rejects an invalid picker refresh or a page selected during renewal', async () => {
       const login = makeIntegration({ inBetweenSteps: true });
@@ -892,6 +914,23 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).not.toHaveBeenCalled();
     });
 
+    it('rejects nested selections before looking up or saving any page', async () => {
+      const invalid = { id: { nested: 'value' } };
+      await expect(
+        integrationService.saveProviderPage('org-1', 'int-1', invalid)
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        integrationService.saveProviderPages(
+          'org-1',
+          'int-1',
+          [{ id: 'valid' }, { id: [invalid] }],
+          jest.fn()
+        )
+      ).rejects.toMatchObject({ status: 400 });
+      expect(integrationRepository.getIntegrationById).not.toHaveBeenCalled();
+      expect(integrationRepository.updateIntegration).not.toHaveBeenCalled();
+    });
+
     it('saveProviderPage clears refreshNeeded and tokenExpiration for non-refreshable page providers', async () => {
       const fetchPageInformation = jest.fn().mockResolvedValue({
         id: '17841459203796488',
@@ -911,6 +950,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       await integrationService.saveProviderPage('org-1', 'int-1', {
         id: '17841459203796488',
         pageId: '12345',
+        repeatedQuery: ['one', 'two'],
       });
 
       expect(integrationRepository.updateIntegration).toHaveBeenCalledWith(

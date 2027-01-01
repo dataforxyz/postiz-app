@@ -747,7 +747,8 @@ model AutomationRun {
 }
 
 // A person that answered STOP to an automated message of an account, kept
-// by the platform's account id so it survives a reconnect of the channel
+// by the md5 of the platform's account id so it survives a reconnect of the
+// channel
 model AutomationOptOut {
   id        String   @id @default(uuid())
   platform  String
@@ -1978,4 +1979,10 @@ model Announcement {
   description String
   color       AnnouncementColor @default(INFO)
   createdAt   DateTime          @default(now())
+}
+
+model BlockedEmailDomain {
+  id        String   @id @default(uuid())
+  domain    String   @unique
+  createdAt DateTime @default(now())
 }

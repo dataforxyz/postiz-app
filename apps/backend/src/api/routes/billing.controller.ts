@@ -343,6 +343,10 @@ export class BillingController {
       throw new HttpException('Unauthorized', 400);
     }
 
+    if (user.deletedAt) {
+      throw new HttpException('This account is deleted', 400);
+    }
+
     const granted = await this._subscriptionService.grantCredits(org.id, body);
     if (!granted) {
       throw new HttpException('No subscription found', 404);
@@ -472,6 +476,10 @@ export class BillingController {
   ) {
     if (!user.isSuperAdmin) {
       throw new Error('Unauthorized');
+    }
+
+    if (user.deletedAt) {
+      throw new HttpException('This account is deleted', 400);
     }
 
     await this._subscriptionService.addSubscription(

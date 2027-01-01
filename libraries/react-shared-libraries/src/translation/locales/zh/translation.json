@@ -613,6 +613,7 @@
   "billing_action": "操作",
   "billing_invoice": "发票",
   "billing_status_paid": "已支付",
+  "billing_status_paid_with_credit": "已用账户余额支付",
   "billing_status_open": "待处理",
   "billing_status_failed": "失败",
   "billing_status_void": "已作废",
@@ -937,6 +938,8 @@
   "label_description": "描述",
   "youtube_description_is_post_text": "你的帖子文本就是视频描述。请在编辑器中编辑。",
   "refund_charges_failed": "无法退款所选费用",
+  "account_credit": "账户余额",
+  "account_credit_refund_notice": "退款不会扣除这笔账户余额。如果你退还了产生这笔余额的原付款，也请在 Stripe 中扣除相应余额，否则客户会收到两次退款。",
   "disputed": "已争议",
   "charge_disputed_no_refund": "该费用已被争议，因此无法退款",
   "billing_discount_modal_still_active": "您的订阅仍在生效。请选择以下其中一个选项以继续。",
@@ -1201,5 +1204,13 @@
   "not_now": "暂不",
   "channel_reconnected_enable": "此频道目前处于停用状态，是否立即启用？",
   "channel_reconnected_limit": "由于已达到套餐的频道数量上限，此频道仍处于停用状态。要启用此频道，请停用另一个频道或升级套餐。",
-  "channel_enable_failed": "无法启用此频道"
+  "channel_enable_failed": "无法启用此频道",
+  "deleted": "已删除",
+  "purge_data": "彻底清除数据",
+  "purge_data_title": "要彻底清除数据吗？",
+  "purge_data_confirm": "此操作会删除该已注销账号的文件和已保存的付款方式，并用随机值替换该账号存储的所有其他数据。此操作无法撤销。",
+  "yes_purge_data": "是，彻底清除数据",
+  "could_not_start_purge": "无法启动数据清除",
+  "purge_started": "数据清除已启动，正在后台运行。",
+  "purge_safety_nets": "同时替换我们为以防万一而保留的、经过扰乱处理的频道和页面 ID。这样一来，这些频道就可以在新的试用期内重新连接，曾回复 STOP 的用户也可以再次收到自动消息，包括来自使用同一页面的其他账户的消息。仅在 GDPR 请求确有此需要时执行。"
 }

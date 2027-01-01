@@ -90,6 +90,7 @@ const services = {
   ],
   getIntegrationsList: jest.fn(),
   getIntegrationById: jest.fn(),
+  pageNeverSelected: jest.fn().mockReturnValue(false),
   reconnectSuggested: () => false,
   createConnectLink: jest.fn(),
   checkAnalytics: jest.fn(),
@@ -281,9 +282,16 @@ describe('MCP tool scopes', () => {
       page: 1,
     };
     const attachments = [{ path: 'file.png', alt: 'alt text' }];
+    const releaseURL = 'https://example.test/published';
     services.getPostsPage.mockResolvedValue({
       posts: [
-        { id: 'post', integration: channel, settings: '{}', attachments },
+        {
+          id: 'post',
+          integration: channel,
+          settings: '{}',
+          attachments,
+          releaseURL,
+        },
       ],
       page: 1,
       total: 51,
@@ -299,11 +307,21 @@ describe('MCP tool scopes', () => {
       ['a']
     );
     expect(result.output).toMatchObject({
-      posts: [{ id: 'post', integrationId: 'a', attachments }],
+      posts: [{ id: 'post', integrationId: 'a', attachments, releaseURL }],
       total: 51,
       hasMore: false,
       page: 1,
     });
+  });
+
+  it('stops an incomplete channel before invoking an MCP provider tool', async () => {
+    const lookup = tools.triggerTool.platformTools(platform).findTags;
+    services.getIntegrationById.mockResolvedValueOnce(channel);
+    services.pageNeverSelected.mockReturnValueOnce(true);
+    await expect(execute(lookup, { integrationId: 'a' })).rejects.toThrow(
+      'connection of this channel was not finished'
+    );
+    expect((socialIntegrationList[0] as any).lookup).not.toHaveBeenCalled();
   });
 
   it('rejects an entire mixed scheduling batch before any writes', async () => {

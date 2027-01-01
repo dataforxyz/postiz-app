@@ -26,7 +26,7 @@ import {
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
-import { difference, uniq } from 'lodash';
+import { difference, isObject, isPlainObject, uniq } from 'lodash';
 import utc from 'dayjs/plugin/utc';
 import { AutopostRepository } from '@gitroom/nestjs-libraries/database/prisma/autopost/autopost.repository';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
@@ -416,8 +416,23 @@ export class IntegrationService {
     if (integration.inBetweenSteps) {
       return !!(provider?.isBetweenSteps || provider?.pageRequiredToPost);
     }
+    return this.pageNeverSelected(integration, provider);
+  }
+
+  // Providers with optional pickers can post as the login once selection is
+  // complete. Required-page providers may already have a valid page ID even
+  // if an old connection still has the inBetweenSteps flag.
+  pageNeverSelected(
+    integration: Pick<
+      Integration,
+      'inBetweenSteps' | 'internalId' | 'rootInternalId'
+    >,
+    provider: SocialProvider
+  ) {
+    if (!provider?.pageRequiredToPost) {
+      return !!(integration.inBetweenSteps && provider?.isBetweenSteps);
+    }
     return (
-      !!provider?.pageRequiredToPost &&
       !!integration.rootInternalId &&
       integration.internalId === integration.rootInternalId &&
       !provider.isPageId?.(integration.internalId)
@@ -717,6 +732,21 @@ export class IntegrationService {
     return this._integrationRepository.checkForDeletedOnceAndUpdate(org, page);
   }
 
+  // The page a user picks is a flat object of ids. Each provider names its
+  // fields differently, so there is no DTO to check it and it is checked here.
+  // A list of strings is let through: the callback's query parameters travel
+  // with the selection, and a repeated one arrives as a list.
+  private isPageSelection(page: any) {
+    return (
+      isPlainObject(page) &&
+      !Object.values(page).some(
+        (value) =>
+          isObject(value) &&
+          !(Array.isArray(value) && value.every((v) => typeof v === 'string'))
+      )
+    );
+  }
+
   private async pageLogin(org: string, id: string, multiple = false) {
     const login = await this._integrationRepository.getIntegrationById(org, id);
     if (!login || login.deletedAt) {
@@ -825,6 +855,9 @@ export class IntegrationService {
   }
 
   async saveProviderPage(org: string, id: string, data: any) {
+    if (!this.isPageSelection(data)) {
+      throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
+    }
     const { login, provider } = await this.pageLogin(org, id);
     const { page } = await this.loadProviderPage(login, provider, data);
     await this.persistProviderPage(login, provider, page);
@@ -839,13 +872,19 @@ export class IntegrationService {
     allPages: any[],
     canAddChannel: () => Promise<boolean>
   ) {
+    if (!Array.isArray(allPages)) {
+      throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
+    }
     if (allPages.length > 100) {
       throw new HttpException(
         'Too many pages selected',
         HttpStatus.BAD_REQUEST
       );
     }
-    if (!allPages.length) {
+    if (
+      !allPages.length ||
+      !allPages.every((page) => this.isPageSelection(page))
+    ) {
       throw new HttpException('Invalid request', HttpStatus.BAD_REQUEST);
     }
     const { login, provider } = await this.pageLogin(org, id, true);

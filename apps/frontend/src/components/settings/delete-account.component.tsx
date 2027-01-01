@@ -15,11 +15,16 @@ import { TrashIcon } from '@gitroom/frontend/components/ui/icons';
 export const useAccountDeletionPermissions = () => {
   const { selfServiceAccountDeletion } = useVariables();
   const user = useUser();
-  const enabled = selfServiceAccountDeletion && user?.isSuperAdmin;
+  const enabled = !!selfServiceAccountDeletion && !!user?.isSuperAdmin;
   return {
-    canDeleteAccount: enabled && !user?.impersonate,
+    canDeleteAccount: enabled && !user?.impersonate && !user?.deletedAt,
     canSendDeletionLink:
-      enabled && user?.impersonate && !!user?.canSendDeletionLink,
+      enabled &&
+      user.impersonate &&
+      !user.deletedAt &&
+      !!user.canSendDeletionLink,
+    canPurgeAccount:
+      enabled && user.impersonate && !!user.deletedAt && !!user.canPurgeAccount,
   };
 };
 

@@ -138,8 +138,20 @@ export class PaymentService {
         .cancelAllSubscriptions(organizationId);
     }
 
+    return this.cancelSubscriptionsAcrossProviders(organizationId);
+  }
+
+  // A previously deleted organization can have a stale or missing local
+  // subscription. Check each provider before erasing the billing references.
+  async cancelSubscriptionsAcrossProviders(organizationId: string) {
     for (const { provider } of this._paymentProviderManager.getProviders()) {
       await provider.cancelAllSubscriptions(organizationId);
+    }
+  }
+
+  async removePaymentMethods(organizationId: string) {
+    for (const { provider } of this._paymentProviderManager.getProviders()) {
+      await provider.removePaymentMethods(organizationId);
     }
   }
 

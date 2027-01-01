@@ -14,6 +14,7 @@ import { fromUtc } from '@gitroom/frontend/components/layout/set.timezone';
 import { useModals } from '@gitroom/frontend/components/layout/new-modal';
 import { useToaster } from '@gitroom/react/toaster/toaster';
 import { Button } from '@gitroom/react/form/button';
+import { Checkbox } from '@gitroom/react/form/checkbox';
 import { ImportDebugPostModal } from '@gitroom/frontend/components/launches/import-debug-post.modal';
 import { useForm, FormProvider } from 'react-hook-form';
 import { classValidatorResolver } from '@hookform/resolvers/class-validator';
@@ -37,12 +38,12 @@ interface Charge {
 
 const useCharges = () => {
   const fetch = useFetch();
-  return useSWR<Charge[]>('/billing/charges', async () => {
+  // loaded again on every open, the credit may have been changed in Stripe
+  return useSWR<{ charges: Charge[]; credit: number }>('/billing/charges', async () => {
     return (await fetch('/billing/charges')).json();
   }, {
     revalidateOnFocus: false,
     revalidateOnReconnect: false,
-    revalidateIfStale: false,
   });
 };
 
@@ -332,7 +333,8 @@ const ChargesModal: FC<{ close: () => void }> = ({ close }) => {
   const fetch = useFetch();
   const t = useT();
   const { openModal } = useModals();
-  const { data: charges, mutate } = useCharges();
+  const { data, mutate } = useCharges();
+  const charges = data?.charges;
   const toast = useToaster();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [refunding, setRefunding] = useState(false);
@@ -423,6 +425,29 @@ const ChargesModal: FC<{ close: () => void }> = ({ close }) => {
 
   return (
     <div className="flex flex-col gap-[16px] min-w-[500px]">
+      {typeof data?.credit === 'number' && (
+        <div
+          className={clsx(
+            'rounded-[8px] border px-[12px] py-[10px] text-[14px] max-w-[600px]',
+            data.credit
+              ? 'border-[#FFAC30]/30 bg-[#FFAC30]/10'
+              : 'border-newTableBorder'
+          )}
+        >
+          <div className="font-[600]">
+            {t('account_credit', 'Account credit')}: $
+            {(data.credit / 100).toFixed(2)}
+          </div>
+          {!!data.credit && (
+            <div>
+              {t(
+                'account_credit_refund_notice',
+                "A refund doesn't remove this credit. If you refund the payment it came from, remove the credit in Stripe too, or the customer gets the money twice."
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <div className="max-h-[400px] overflow-y-auto">
         {!charges?.length ? (
           <div className="text-center py-[20px] text-newTextColor/60">
@@ -695,6 +720,11 @@ const ImpersonatedUser = () => {
       >
         {user?.email || user?.id}
       </span>
+      {!!user?.deletedAt && (
+        <span className="ms-[8px] px-[8px] rounded-[4px] bg-red-500 text-white">
+          {t('deleted', 'deleted')}
+        </span>
+      )}
     </div>
   );
 };
@@ -1411,6 +1441,97 @@ const GrantCredits = () => {
   );
 };
 
+const PurgeDataModal: FC<{ id?: string; close: () => void }> = ({
+  id,
+  close,
+}) => {
+  const fetch = useFetch();
+  const toast = useToaster();
+  const t = useT();
+  const [safetyNets, setSafetyNets] = useState(false);
+  const [purging, setPurging] = useState(false);
+
+  const submit = useCallback(async () => {
+    if (!id || purging) return;
+    setPurging(true);
+    try {
+      const response = await fetch('/user/purge', {
+        method: 'POST',
+        body: JSON.stringify({ id, safetyNets }),
+      }).catch(() => null);
+      if (!response?.ok) {
+        const data = await response?.json().catch(() => ({ message: '' }));
+        toast.show(
+          (typeof data?.message === 'string' && data.message) ||
+            t('could_not_start_purge', 'Could not start the purge'),
+          'warning'
+        );
+        return;
+      }
+      toast.show(
+        t('purge_started', 'The purge started, it runs in the background')
+      );
+      close();
+    } finally {
+      setPurging(false);
+    }
+  }, [close, fetch, id, purging, safetyNets, t, toast]);
+
+  return (
+    <div className="flex flex-col gap-[16px] max-w-[600px]">
+      <div>
+        {t(
+          'purge_data_confirm',
+          'This deletes the files of this deleted account and its saved payment methods, and replaces everything else it stored with random values. This cannot be undone.'
+        )}
+      </div>
+      <div className="flex gap-[10px]">
+        <Checkbox
+          disableForm={true}
+          checked={safetyNets}
+          variant="hollow"
+          onChange={(e) => setSafetyNets(e.target.value)}
+        />
+        <div>
+          {t(
+            'purge_safety_nets',
+            'Also replace the scrambled channel and page IDs we keep as a safety net. The channels can then be connected in a new trial, and people who answered STOP can get automated messages again, also from other accounts that use the same page. Only for GDPR requests that need it.'
+          )}
+        </div>
+      </div>
+      <div className="flex gap-[12px]">
+        <Button className="!bg-red-800" onClick={submit} loading={purging}>
+          {t('yes_purge_data', 'Yes, purge the data')}
+        </Button>
+        <Button onClick={close}>{t('no_go_back', 'No, go back')}</Button>
+      </div>
+    </div>
+  );
+};
+
+const PurgeData = () => {
+  const user = useUser();
+  const { openModal } = useModals();
+  const t = useT();
+
+  const handleClick = useCallback(() => {
+    openModal({
+      title: t('purge_data_title', 'Purge Data?'),
+      destructive: true,
+      children: (close) => <PurgeDataModal id={user?.id} close={close} />,
+    });
+  }, [openModal, t, user?.id]);
+
+  return (
+    <div
+      className="px-[10px] rounded-[4px] bg-red-700 text-white cursor-pointer whitespace-nowrap"
+      onClick={handleClick}
+    >
+      {t('purge_data', 'Purge Data')}
+    </div>
+  );
+};
+
 const ViewErrors = () => {
   const t = useT();
   const handleClick = useCallback(() => {
@@ -1437,6 +1558,21 @@ const ViewStats = () => {
       onClick={handleClick}
     >
       {t('view_stats', 'View Stats')}
+    </div>
+  );
+};
+
+const ViewBlockedDomains = () => {
+  const t = useT();
+  const handleClick = useCallback(() => {
+    window.location.href = '/admin/blocked-domains';
+  }, []);
+  return (
+    <div
+      className="px-[10px] rounded-[4px] bg-blue-700 text-white cursor-pointer whitespace-nowrap"
+      onClick={handleClick}
+    >
+      {t('blocked_domains', 'Blocked Domains')}
     </div>
   );
 };
@@ -1494,10 +1630,14 @@ const SwitchUser = () => {
   });
 
   const mapData = useMemo(() => {
-    // one row per user-organization: dedupe by user id, drop the impersonated user
+    // one row per user-organization: dedupe by user id, drop the impersonated
+    // user and deleted accounts
     const seen = new Set<string>();
     return (data || [])
-      .filter((curr: any) => curr?.user?.id !== currentUser?.id)
+      .filter(
+        (curr: any) =>
+          curr?.user?.id !== currentUser?.id && !curr?.user?.deletedAt
+      )
       .filter((curr: any) => {
         if (seen.has(curr?.user?.id)) {
           return false;
@@ -1624,6 +1764,7 @@ const SwitchUser = () => {
 
 export const Impersonate = () => {
   const fetch = useFetch();
+  const { canPurgeAccount } = useAccountDeletionPermissions();
   const [name, setName] = useState('');
   const { isSecured, billingEnabled } = useVariables();
   const user = useUser();
@@ -1631,7 +1772,9 @@ export const Impersonate = () => {
     if (!name) {
       return [];
     }
-    const value = await (await fetch(`/user/impersonate?name=${name}`)).json();
+    const value = await (
+      await fetch(`/user/impersonate?name=${encodeURIComponent(name)}`)
+    ).json();
     return value;
   }, [name]);
   const stopImpersonating = useCallback(async () => {
@@ -1683,6 +1826,7 @@ export const Impersonate = () => {
           curr?.user?.providerName === 'LOCAL'
             ? 'PASSWORD'
             : curr?.user?.providerName,
+        deleted: !!curr?.user?.deletedAt,
       }),
       []
     );
@@ -1707,11 +1851,14 @@ export const Impersonate = () => {
                     X
                   </div>
                 </div>
-                {user?.tier?.current === 'FREE' && <Subscription />}
-                {user?.tier?.team_members && <AddTeamMember />}
+                {user?.tier?.current === 'FREE' && !user?.deletedAt && (
+                  <Subscription />
+                )}
+                {user?.tier?.team_members && !user?.deletedAt && <AddTeamMember />}
                 {billingEnabled && <ManageBilling />}
-                {billingEnabled && <GrantCredits />}
-                <SwitchUser />
+                {billingEnabled && !user?.deletedAt && <GrantCredits />}
+                {!user?.deletedAt && <SwitchUser />}
+                {canPurgeAccount && <PurgeData />}
               </div>
             ) : (
               <div className="flex items-center gap-[10px] mobile:flex-wrap">
@@ -1731,6 +1878,7 @@ export const Impersonate = () => {
                 <AddAnnouncement />
                 <ViewErrors />
                 <ViewStats />
+                <ViewBlockedDomains />
               </div>
             )}
           </div>
@@ -1748,7 +1896,9 @@ export const Impersonate = () => {
                     className="p-[10px] border-b border-customColor6 hover:bg-tableBorder cursor-pointer whitespace-nowrap truncate"
                   >
                     {t('user_1', 'user:')}
-                    {user?.id?.split('-')?.at(-1)} - {user?.name} - {user?.email}{' '}
+                    {user?.id?.split('-')?.at(-1)}
+                    {user?.deleted && ` - ${t('deleted', 'deleted')}`} - {user?.name} -{' '}
+                    {user?.email}{' '}
                     - {user?.orgName} ({user?.role} / {user?.tier} / {user?.providerName})
                   </div>
                 ))}

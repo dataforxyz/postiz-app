@@ -15,8 +15,10 @@ const DNS_TIMEOUT_MS = 5_000;
 const BLOCKED_IPV4_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0x00000000, 8], // 0.0.0.0/8 (current network)
   [0x0a000000, 8], // 10.0.0.0/8 (private)
+  [0x2276e000, 20], // 34.118.224.0/20 (GKE services)
   [0x64400000, 10], // 100.64.0.0/10 (shared address space)
   [0x7f000000, 8], // 127.0.0.0/8 (loopback)
+  [0xa83f8110, 32], // 168.63.129.16 (Azure platform endpoint)
   [0xa9fe0000, 16], // 169.254.0.0/16 (link-local and metadata)
   [0xac100000, 12], // 172.16.0.0/12 (private)
   [0xc0000000, 24], // 192.0.0.0/24 (IETF protocol assignments)
@@ -31,20 +33,12 @@ const BLOCKED_IPV4_RANGES: ReadonlyArray<readonly [number, number]> = [
 ];
 
 const BLOCKED_IPV6_RANGES: ReadonlyArray<readonly [bigint, number]> = [
-  [ipv6ToBigInt('::'), 128], // unspecified
-  [ipv6ToBigInt('::1'), 128], // loopback
-  [ipv6ToBigInt('64:ff9b::'), 96], // IPv4/IPv6 translation
-  [ipv6ToBigInt('64:ff9b:1::'), 48], // local-use translation
-  [ipv6ToBigInt('100::'), 64], // discard-only
   [ipv6ToBigInt('2001::'), 23], // IETF special-purpose space
   [ipv6ToBigInt('2001:db8::'), 32], // documentation
   [ipv6ToBigInt('2002::'), 16], // deprecated 6to4
+  [ipv6ToBigInt('2600:2d00:0:4::'), 64], // GKE services
+  [ipv6ToBigInt('3ffe::'), 16], // retired 6bone allocation
   [ipv6ToBigInt('3fff::'), 20], // documentation
-  [ipv6ToBigInt('5f00::'), 16], // segment-routing SIDs
-  [ipv6ToBigInt('fc00::'), 7], // unique-local
-  [ipv6ToBigInt('fe80::'), 10], // link-local
-  [ipv6ToBigInt('fec0::'), 10], // deprecated site-local/reserved
-  [ipv6ToBigInt('ff00::'), 8], // multicast
 ];
 
 export type WebhookDnsRecord = { address: string; family: number };
@@ -126,17 +120,15 @@ export function isBlockedIPv6(ip: string): boolean {
     return true;
   }
 
-  // Check the embedded IPv4 address in both mapped and translated (SIIT) form.
-  const prefix = value >> BigInt(32);
-  if (prefix === BigInt(0xffff) || prefix === BigInt(0xffff0000)) {
+  // Only IPv4-mapped addresses and global unicast can be public destinations.
+  if (value >> BigInt(32) === BigInt(0xffff)) {
     const ipv4 = Number(value & BigInt(0xffffffff)) >>> 0;
     return BLOCKED_IPV4_RANGES.some(([network, prefix]) =>
       isInIpv4Cidr(ipv4, network, prefix)
     );
   }
 
-  // Deprecated IPv4-compatible addresses can reach IPv4 destinations too.
-  if (value >> BigInt(32) === BigInt(0)) return true;
+  if (value >> BigInt(125) !== BigInt(1)) return true; // 2000::/3
 
   return BLOCKED_IPV6_RANGES.some(([network, prefix]) =>
     isInIpv6Cidr(value, network, prefix)

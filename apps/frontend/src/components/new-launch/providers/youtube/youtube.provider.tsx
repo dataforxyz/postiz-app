@@ -13,7 +13,10 @@ import { useWatch } from 'react-hook-form';
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { Select } from '@gitroom/react/form/select';
 import { Checkbox } from '@gitroom/react/form/checkbox';
-import { YoutubePreview } from '@gitroom/frontend/components/new-launch/providers/youtube/youtube.preview';
+import {
+  youtubeComments,
+  YoutubePreview,
+} from '@gitroom/frontend/components/new-launch/providers/youtube/youtube.preview';
 import { useIntegration } from '@gitroom/frontend/components/launches/helpers/use.integration';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 const type = [
@@ -139,7 +142,8 @@ const YoutubeSettings: FC = () => {
 };
 export default withProvider({
   postComment: PostComment.COMMENT,
-  comments: false,
+  comments: youtubeComments,
+  rootOnlyWhenCommentsDisabled: true,
   minimumCharacters: [],
   SettingsComponent: YoutubeSettings,
   CustomPreviewComponent: YoutubePreview,

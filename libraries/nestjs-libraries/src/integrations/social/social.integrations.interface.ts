@@ -140,6 +140,12 @@ export interface ISocialMediaIntegration {
     integration: Integration
   ): Promise<PostResponse[]>; // Like `post`, but may return a `pending` response the workflow resolves via checkPostStatus / finalizePost
 
+  // A channel may have permission to publish the root but not its comments.
+  // Validation shows this reason and workers skip already queued comments.
+  commentRestriction?(
+    integration: Pick<Integration, 'scopes'>
+  ): string | undefined;
+
   comment?(
     id: string,
     postId: string,

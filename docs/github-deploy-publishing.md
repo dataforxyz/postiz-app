@@ -40,6 +40,17 @@ reload-on-merge cron jobs are retired.
   disabled channels individually after a plan change. Account deletion,
   public super-admin access and UTM tracking each require a separate opt-in.
   Configure attribution, ad pixels, billing and analytics only when intended.
+- YouTube uploads keep their existing permissions by default. To enable
+  comments, set `ENABLE_YOUTUBE_COMMENTS=true` on the frontend, backend and
+  worker, then reconnect the intended channels to grant `youtube.force-ssl`.
+- `ENABLE_SELF_SERVICE_ACCOUNT_DELETION` also gates administrator-assisted
+  purge of previously deleted accounts. Leave this off unless the operators
+  intend to remove stored content and payment methods. Keep the API and
+  workers consistent. Review ownership and billing, test on disposable data
+  and confirm the deletion workflow finishes before retiring its worker.
+- Review `BLOCKED_EMAIL_DOMAINS` before upgrading. It now affects existing
+  non-admin sessions, including subdomains. The database-backed list on
+  the super-admin page is combined with the environment setting.
 - Legacy Veo 3 and `KIEAI_API_KEY` are no longer supported. Seedance requires
   both `ENABLE_SEEDANCE=true` and `EVOLINK_API_KEY`. The image slides renderer
   now uses Cloudflare storage and RunPod in place of Transloadit and also

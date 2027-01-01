@@ -18,6 +18,7 @@ export const UserContext = createContext<
       isLifetime?: boolean;
       impersonate: boolean;
       canSendDeletionLink?: boolean;
+      canPurgeAccount?: boolean;
       allowTrial: boolean;
       isTrailing: boolean;
       streakSince: string | null;

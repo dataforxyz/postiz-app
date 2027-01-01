@@ -54,6 +54,7 @@ describe('PublicIntegrationsController', () => {
     getInternalIntegrationsList: jest.fn(),
     getIntegrationHealthList: jest.fn(),
     getIntegrationById: jest.fn(),
+    pageNeverSelected: jest.fn().mockReturnValue(false),
     createConnectLink: jest.fn(),
   };
   const postsService = {
@@ -94,6 +95,36 @@ describe('PublicIntegrationsController', () => {
       {} as any,
       {} as any
     );
+  });
+
+  it('requires account selection before invoking a channel tool or refreshing its token', async () => {
+    const lookup = jest.fn();
+    socialIntegrationList.push({ identifier: 'pending', lookup } as any);
+    try {
+      integrationService.getIntegrationById.mockResolvedValueOnce({
+        id: 'row',
+        providerIdentifier: 'pending',
+        inBetweenSteps: true,
+      });
+      integrationService.pageNeverSelected.mockReturnValueOnce(true);
+      integrationManager.getAllTools.mockReturnValueOnce({
+        pending: [{ methodName: 'lookup' }],
+      });
+      await expect(
+        controller.triggerIntegrationTool(
+          { id: 'org' } as any,
+          'row',
+          { methodName: 'lookup', data: {} },
+          {
+            tokenScopes: { permissions: ['read'], integrationIds: ['row'] },
+          } as any
+        )
+      ).rejects.toMatchObject({ status: 400 });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    } finally {
+      socialIntegrationList.pop();
+    }
   });
 
   it('retries a provider tool once with rotated credentials and identifies channel failure', async () => {

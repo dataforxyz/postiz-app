@@ -82,6 +82,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
           utmTracking={utmTracking}
           datafast={!!datafastId}
           clippingEnabled={process.env.ENABLE_CLIPPING === 'true'}
+          youtubeCommentsEnabled={process.env.ENABLE_YOUTUBE_COMMENTS === 'true'}
           selfServiceAccountDeletion={
             process.env.ENABLE_SELF_SERVICE_ACCOUNT_DELETION === 'true'
           }

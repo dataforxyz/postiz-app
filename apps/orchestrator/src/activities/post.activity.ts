@@ -219,7 +219,12 @@ export class PostActivity {
       integration.providerIdentifier
     );
 
-    return !!getIntegration.comment;
+    // The workflow checks this before publishing. A channel with an older
+    // grant can still publish its root and deliver the publication webhook.
+    return (
+      !!getIntegration.comment &&
+      !getIntegration.commentRestriction?.(integration)
+    );
   }
 
   @ActivityMethod()

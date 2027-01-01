@@ -110,13 +110,51 @@ export class ClippingService {
   }
 
   private async removeFiles(keys: string[]) {
+    let failed = 0;
     for (const key of keys) {
       try {
         await this.storage.removeFile(key);
       } catch (err) {
+        failed++;
         console.error(`Could not remove clipping file ${key}:`, err);
       }
     }
+
+    return failed;
+  }
+
+  // The working files of a deleted organization that were left when removing
+  // them failed, in the form of the pages of media: there is only one
+  async deleteOrganizationFiles(org: string) {
+    // this storage never had any
+    if (!this.storage.writeFile || !this.storage.publicUrl) {
+      return { cursor: null as string | null, failed: 0 };
+    }
+
+    const publicUrl = this.storage.publicUrl.bind(this.storage);
+    let failed = 0;
+    for (const { id, clips } of await this._clippingRepository.getDeletedOrganizationClippings(
+      org
+    )) {
+      // A clip keeps its original public URL when the bucket domain changes.
+      // Use that URL for reference checks only. Derive all keys from the ID.
+      const outputs = new Map<string, string | null>();
+      const working = Object.values(this.keys(id));
+      for (const clip of clips) {
+        const keys = this.clipKeys(clip.id);
+        working.push(keys.source, keys.words);
+        outputs.set(publicUrl(keys.output), clip.path);
+        outputs.set(publicUrl(keys.thumbnail), clip.thumbnail);
+      }
+      failed += await this.removeFiles(working);
+      failed += await this._mediaService.removeUnrecordedFiles(
+        org,
+        [...outputs.keys()],
+        outputs
+      );
+    }
+
+    return { cursor: null as string | null, failed };
   }
 
   private failureMessage(failure?: ProcessorFailure | null) {

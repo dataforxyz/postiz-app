@@ -17,6 +17,7 @@ function fixture() {
   const post = {
     groupBy: jest.fn().mockResolvedValue([]),
     findMany: jest.fn().mockResolvedValue([]),
+    updateMany: jest.fn(),
   };
   const customer = { findMany: jest.fn().mockResolvedValue([]) };
   const encryption = {
@@ -41,6 +42,58 @@ function fixture() {
 
 describe('IntegrationRepository channel scopes', () => {
   const allowed = ['channel-1', 'channel-2'];
+
+  it('returns account deletion writes for remaining channels without reading credentials', async () => {
+    const { repo, integration, post } = fixture();
+    integration.findMany.mockResolvedValue([
+      { id: 'old', internalId: 'already-deleted', deletedAt: new Date() },
+      {
+        id: 'active',
+        internalId: 'page',
+        rootInternalId: 'login',
+        picture: 'picture',
+        providerIdentifier: 'facebook',
+        deletedAt: null,
+      },
+    ]);
+    post.updateMany.mockReturnValue('posts write');
+    integration.update.mockReturnValue('channel write');
+    const deletion = await repo.deleteIntegrationsForAccount('org', true);
+    expect(integration.findMany.mock.calls[0][0]).toEqual({
+      where: { organizationId: 'org' },
+      select: {
+        id: true,
+        internalId: true,
+        rootInternalId: true,
+        picture: true,
+        providerIdentifier: true,
+        deletedAt: true,
+      },
+    });
+    expect(deletion).toEqual({
+      writes: ['posts write', 'channel write'],
+      channels: [
+        {
+          internalId: 'page',
+          picture: 'picture',
+          providerIdentifier: 'facebook',
+        },
+      ],
+    });
+    expect(integration.update).toHaveBeenCalledTimes(1);
+    expect(integration.update).toHaveBeenCalledWith({
+      where: { id: 'active' },
+      data: expect.objectContaining({
+        picture: null,
+        profile: null,
+        refreshToken: null,
+        token: expect.stringMatching(/^deleted_/),
+        customInstanceDetails: null,
+        deletedAt: expect.any(Date),
+      }),
+      select: { id: true },
+    });
+  });
 
   it('intersects the requested channel with allowed IDs in reads and deletes', async () => {
     const { repo, integration, post } = fixture();

@@ -17,6 +17,8 @@ import { GeneralPreviewComponent } from '@gitroom/frontend/components/launches/g
 import { IntegrationContext } from '@gitroom/frontend/components/launches/helpers/use.integration';
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { useFetch } from '@gitroom/helpers/utils/custom.fetch';
+import { useVariables } from '@gitroom/react/helpers/variable.context';
+import type { Integrations } from '@gitroom/frontend/components/launches/calendar.context';
 import useSWR from 'swr';
 import { InternalChannels } from '@gitroom/frontend/components/launches/internal.channels';
 import { AutomationSelect } from '@gitroom/frontend/components/launches/automation.select.component';
@@ -41,8 +43,16 @@ interface CharacterCondition {
   maximumCharacters: number;
 }
 
+type CommentMode = boolean | 'no-media';
+
 export const withProvider = function <T extends object>(params: {
-  comments?: boolean | 'no-media';
+  comments?:
+    | CommentMode
+    | ((
+        variables: ReturnType<typeof useVariables>,
+        channel?: Integrations
+      ) => CommentMode);
+  rootOnlyWhenCommentsDisabled?: boolean;
   postComment: PostComment;
   minimumCharacters: CharacterCondition[];
   SettingsComponent: FC<{
@@ -67,6 +77,7 @@ export const withProvider = function <T extends object>(params: {
   const Wrapped = forwardRef((props: { id: string }, ref) => {
     const t = useT();
     const fetch = useFetch();
+    const variables = useVariables();
     const {
       current,
       selectedIntegration,
@@ -114,6 +125,10 @@ export const withProvider = function <T extends object>(params: {
       }))
     );
 
+    const comments =
+      typeof params.comments === 'function'
+        ? params.comments(variables, selectedIntegration?.integration)
+        : params.comments ?? true;
     useEffect(() => {
       if (!setTotalChars) {
         return;
@@ -139,9 +154,7 @@ export const withProvider = function <T extends object>(params: {
       }
 
       if (current) {
-        setComments(
-          typeof params.comments === 'undefined' ? true : params.comments
-        );
+        setComments(comments);
         setEditor(selectedIntegration?.integration.editor);
         setPostComment(postComment);
         setTotalChars(
@@ -154,7 +167,7 @@ export const withProvider = function <T extends object>(params: {
               )
         );
       }
-    }, [justCurrent, current, isGlobal, setTotalChars]);
+    }, [justCurrent, current, isGlobal, setTotalChars, comments]);
 
     const hasMediaSettings = useMediaSettingsValues().some(
       (p) => p.media?.length
@@ -182,12 +195,14 @@ export const withProvider = function <T extends object>(params: {
     );
 
     const value = useMemo(() => {
-      if (internal?.integrationValue?.length) {
-        return internal.integrationValue;
-      }
-
-      return global;
-    }, [internal, global, isGlobal]);
+      const entries = internal?.integrationValue?.length
+        ? internal.integrationValue
+        : global;
+      // Keep the full thread editable and available to the other channels.
+      return params.rootOnlyWhenCommentsDisabled && !comments
+        ? entries.slice(0, 1)
+        : entries;
+    }, [internal, global, comments]);
 
     const form = useForm({
       resolver: classValidatorResolver(dto || Empty),

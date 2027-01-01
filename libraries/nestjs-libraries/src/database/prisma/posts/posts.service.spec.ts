@@ -47,12 +47,14 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { YoutubeProvider } from '@gitroom/nestjs-libraries/integrations/social/youtube.provider';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { PostsService } from './posts.service';
 
 describe('PostsService', () => {
   const postRepository = {
     getPostById: jest.fn(),
+    getPost: jest.fn(),
     changeState: jest.fn(),
     changeDate: jest.fn(),
     updatePublishedReleaseIfMatching: jest.fn(),
@@ -79,6 +81,7 @@ describe('PostsService', () => {
   };
   const integrationService = {
     disconnectChannel: jest.fn(),
+    getIntegrationById: jest.fn(),
     withPeriodTotals: (data: unknown) => data,
   };
   const mediaService = {};
@@ -127,6 +130,112 @@ describe('PostsService', () => {
       refreshIntegrationService as any,
       {} as any,
       {} as any
+    );
+  });
+
+  describe('channel comment permissions', () => {
+    const originalEnv = process.env;
+    const grant = JSON.stringify([
+      'https://www.googleapis.com/auth/youtube.force-ssl',
+    ]);
+    const channel = {
+      id: 'channel',
+      name: 'Channel',
+      providerIdentifier: 'youtube',
+      scopes: null,
+    };
+    const video = { content: 'Video', image: [{ path: 'video.mp4' }] };
+    const comment = { content: 'Comment' };
+    const settings = { type: 'public', title: 'Video' };
+
+    beforeEach(() => {
+      process.env = { ...originalEnv, ENABLE_YOUTUBE_COMMENTS: 'true' };
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it.each([
+      ['false', grant, /disabled/],
+      ['true', null, /Reconnect/],
+      ['true', 'invalid', /Reconnect/],
+      [
+        'true',
+        '["https://www.googleapis.com/auth/youtube.upload"]',
+        /Reconnect/,
+      ],
+      ['true', grant, true],
+    ] as const)(
+      'validates comments using only stored permissions with the flag %s and grants %s',
+      async (enabled, scopes, expected) => {
+        process.env.ENABLE_YOUTUBE_COMMENTS = enabled;
+        integrationManager.getSocialIntegration.mockReturnValueOnce(
+          new YoutubeProvider()
+        );
+        integrationService.getIntegrationById.mockResolvedValueOnce({
+          ...channel,
+          scopes,
+        });
+        const submitted = { id: channel.id, scopes: grant };
+        const [result] = await service.validatePosts('org', [
+          { integration: submitted, settings, value: [video, comment] },
+        ]);
+        expect(integrationService.getIntegrationById).toHaveBeenCalledWith(
+          'org',
+          channel.id
+        );
+        expect(result.errors).toEqual(
+          expected === true ? true : expect.stringMatching(expected)
+        );
+        expect(result).not.toHaveProperty('scopes');
+      }
+    );
+
+    it('allows a video without comments on an older channel', async () => {
+      integrationManager.getSocialIntegration.mockReturnValueOnce(
+        new YoutubeProvider()
+      );
+      integrationService.getIntegrationById.mockResolvedValueOnce(channel);
+      await expect(
+        service.validatePosts('org', [
+          { integration: { id: channel.id }, settings, value: [video] },
+        ])
+      ).resolves.toMatchObject([{ valid: true, errors: true }]);
+    });
+
+    it.each(['status', 'date'])(
+      'blocks scheduling a saved thread before changing its %s',
+      async (route) => {
+        integrationManager.getSocialIntegration.mockReturnValueOnce(
+          new YoutubeProvider()
+        );
+        postRepository.getPostById.mockResolvedValueOnce({
+          id: 'root',
+          integrationId: channel.id,
+          integration: channel,
+          state: route === 'status' ? 'DRAFT' : 'ERROR',
+        });
+        postRepository.getPost.mockResolvedValueOnce({
+          childrenPost: [{ id: 'reply' }],
+        });
+        const scope = [channel.id];
+        await expect(
+          route === 'status'
+            ? service.changePostStatus('org', 'root', 'schedule', scope)
+            : service.changeDate('org', 'root', '2099-01-01', 'schedule', scope)
+        ).rejects.toThrow(/Reconnect/);
+        expect(postRepository.getPost).toHaveBeenCalledWith(
+          'root',
+          false,
+          'org',
+          true,
+          scope
+        );
+        expect(postRepository.changeState).not.toHaveBeenCalled();
+        expect(postRepository.changeDate).not.toHaveBeenCalled();
+        expect(rawWorkflowStart).not.toHaveBeenCalled();
+      }
     );
   });
 
@@ -1166,6 +1275,13 @@ describe('PostsRepository integration scope', () => {
     });
     expect(direct.select).not.toHaveProperty('note');
     expect(direct.select.integration.select).not.toHaveProperty('token');
+  });
+
+  it('ignores a non-string platform ID before looking up a webhook post', async () => {
+    await expect(
+      repo.getPostByForWebhookId({} as any, 'channel', 'org', 'release')
+    ).resolves.toEqual([]);
+    expect(model.findMany).not.toHaveBeenCalled();
   });
 
   it('skips a delayed legacy placeholder even if a different upload is the last match', async () => {

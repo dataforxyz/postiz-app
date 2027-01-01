@@ -613,6 +613,7 @@
   "billing_action": "Ação",
   "billing_invoice": "Fatura",
   "billing_status_paid": "Paga",
+  "billing_status_paid_with_credit": "Paga com crédito",
   "billing_status_open": "Pendente",
   "billing_status_failed": "Falhou",
   "billing_status_void": "Anulada",
@@ -937,6 +938,8 @@
   "label_description": "Descrição",
   "youtube_description_is_post_text": "O texto da sua publicação é a descrição do vídeo. Edite-o no editor.",
   "refund_charges_failed": "Não foi possível reembolsar as cobranças selecionadas",
+  "account_credit": "Crédito na conta",
+  "account_credit_refund_notice": "O reembolso não remove este crédito. Se você reembolsar o pagamento que gerou o crédito, remova também o crédito no Stripe. Caso contrário, o cliente receberá o dinheiro duas vezes.",
   "disputed": "Contestada",
   "charge_disputed_no_refund": "Esta cobrança foi contestada e, portanto, não pode ser reembolsada",
   "billing_discount_modal_still_active": "Sua assinatura ainda está ativa. Escolha uma das opções abaixo para continuar.",
@@ -1201,5 +1204,13 @@
   "not_now": "Agora não",
   "channel_reconnected_enable": "O canal está desativado. Deseja ativá-lo agora?",
   "channel_reconnected_limit": "O canal continua desativado porque você atingiu o limite de canais do seu plano. Para ativá-lo, desative outro canal ou mude para um plano superior.",
-  "channel_enable_failed": "Não foi possível ativar o canal"
+  "channel_enable_failed": "Não foi possível ativar o canal",
+  "deleted": "excluído",
+  "purge_data": "Apagar dados definitivamente",
+  "purge_data_title": "Apagar dados definitivamente?",
+  "purge_data_confirm": "Esta ação apaga os arquivos e as formas de pagamento salvas desta conta já excluída e substitui todos os demais dados armazenados pela conta por valores aleatórios. Esta ação não pode ser desfeita.",
+  "yes_purge_data": "Sim, apagar os dados definitivamente",
+  "could_not_start_purge": "Não foi possível iniciar a exclusão definitiva",
+  "purge_started": "A exclusão definitiva foi iniciada e está em andamento em segundo plano",
+  "purge_safety_nets": "Substitua também os IDs embaralhados dos canais e das páginas que mantemos como medida de segurança. Assim, os canais poderão ser conectados em um novo período de teste, e as pessoas que responderam STOP poderão voltar a receber mensagens automatizadas, inclusive de outras contas que usam a mesma página. Faça isso apenas para solicitações relacionadas ao GDPR que exijam essa medida."
 }

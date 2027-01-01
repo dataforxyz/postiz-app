@@ -21,7 +21,6 @@ import { TikTokDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settin
 import { timer } from '@gitroom/helpers/utils/timer';
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
-import { createReadStream } from 'fs';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import { Integration } from '@prisma/client';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
@@ -928,8 +927,9 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       return { body: response.body, release: () => controller.abort() };
     }
 
-    const stream = createReadStream(
-      localPath || this.localMediaPath(path, 'tiktok-error-upload'),
+    const stream = await this.localMediaStream(
+      localPath || path,
+      'tiktok-error-upload',
       { start, end }
     );
     return { body: stream, release: () => stream.destroy() };
@@ -1450,13 +1450,14 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     const { status, postIds: [publicPostId] } =
       await this.fetchTikTokPublishStatus(publishId, accessToken);
 
-    if (draft && status === 'FAILED') {
-      console.warn(`TikTok inbox upload ${publishId} failed after delivery`);
-    }
-
     if (!publicPostId) {
       // a draft with no public post (not published yet, or published as
       // non-public) keeps opening the inbox instead of asking to retry
+      if (draft) {
+        console.log(
+          `TikTok inbox upload ${publishId} status: ${status || 'unknown'}`
+        );
+      }
       return draft ? undefined : { pending: true as const };
     }
 

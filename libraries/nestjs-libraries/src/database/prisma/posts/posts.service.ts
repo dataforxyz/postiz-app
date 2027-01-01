@@ -1642,14 +1642,14 @@ export class PostsService {
           valid = validationErrors.length === 0;
         }
 
-        // Provider-specific media validation (the old client `checkValidity`).
+        // Only the stored channel can tell us which permissions were granted.
         let errors: string | true = true;
         try {
-          errors = await provider.checkValidity(
-            media,
-            settings,
-            additionalSettings
-          );
+          const restriction =
+            media.length > 1 && provider.commentRestriction?.(integration);
+          errors =
+            restriction ||
+            (await provider.checkValidity(media, settings, additionalSettings));
         } catch (err: any) {
           errors = err?.message || 'Invalid media';
         }
@@ -2157,6 +2157,31 @@ export class PostsService {
     return this._postRepository.recordPostError(id, err, body);
   }
 
+  // Scheduling a saved thread bypasses validatePosts. Check for a child
+  // only when this channel cannot comment, so root-only posts still work.
+  private async checkScheduledComments(
+    orgId: string,
+    id: string,
+    integration: Pick<Integration, 'providerIdentifier' | 'scopes'>,
+    allowedIntegrationIds?: string[]
+  ) {
+    const restriction = this._integrationManager
+      .getSocialIntegration(integration.providerIdentifier)
+      ?.commentRestriction?.(integration);
+    if (!restriction) return;
+
+    const root = await this._postRepository.getPost(
+      id,
+      false,
+      orgId,
+      true,
+      allowedIntegrationIds
+    );
+    if (root?.childrenPost?.length) {
+      throw new BadRequestException(restriction);
+    }
+  }
+
   async changePostStatus(
     orgId: string,
     id: string,
@@ -2177,6 +2202,14 @@ export class PostsService {
 
     const previousState = getPostById.state;
     const state: State = status === 'draft' ? 'DRAFT' : 'QUEUE';
+    if (state === 'QUEUE') {
+      await this.checkScheduledComments(
+        orgId,
+        id,
+        getPostById.integration,
+        allowedIntegrationIds
+      );
+    }
     await this._postRepository.changeState(id, state);
 
     try {
@@ -2244,6 +2277,14 @@ export class PostsService {
     // List the runs before writing the date. No other calendar edit or
     // waking worker may act on a date that could still be rolled back.
     const targetState: State = previousState === 'DRAFT' ? 'DRAFT' : 'QUEUE';
+    if (action === 'schedule' && targetState === 'QUEUE') {
+      await this.checkScheduledComments(
+        orgId,
+        id,
+        getPostById.integration,
+        allowedIntegrationIds
+      );
+    }
     const workflow =
       action === 'schedule' || queued
         ? await this.prepareWorkflow(

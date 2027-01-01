@@ -21,6 +21,8 @@ const mockUser = {
   isSuperAdmin: true,
   impersonate: false,
   canSendDeletionLink: true,
+  canPurgeAccount: false,
+  deletedAt: null as Date | null,
   tier: { current: 'FREE' },
 };
 const mockVariables = { selfServiceAccountDeletion: true };
@@ -86,6 +88,8 @@ beforeEach(() => {
   mockUser.isSuperAdmin = true;
   mockUser.impersonate = false;
   mockUser.canSendDeletionLink = true;
+  mockUser.canPurgeAccount = false;
+  mockUser.deletedAt = null;
   mockVariables.selfServiceAccountDeletion = true;
 });
 
@@ -95,8 +99,33 @@ it('hides the assisted link when the server rejects self-impersonation', () => {
   expect(renderHook(useAccountDeletionPermissions).result.current).toEqual({
     canDeleteAccount: false,
     canSendDeletionLink: false,
+    canPurgeAccount: false,
   });
 });
+
+it.each([
+  [false, true, true, true, true, false],
+  [true, false, true, true, true, false],
+  [true, true, false, true, true, false],
+  [true, true, true, false, true, false],
+  [true, true, true, true, false, false],
+  [true, true, true, true, true, true],
+])(
+  'requires opt-in, admin, impersonation, deletion and server approval to purge %#',
+  (enabled, admin, impersonating, deleted, approved, allowed) => {
+    mockVariables.selfServiceAccountDeletion = enabled;
+    mockUser.isSuperAdmin = admin;
+    mockUser.impersonate = impersonating;
+    mockUser.deletedAt = deleted ? new Date() : null;
+    mockUser.canPurgeAccount = approved;
+    const { result } = renderHook(useAccountDeletionPermissions);
+    expect(result.current.canPurgeAccount).toBe(allowed);
+    if (deleted) {
+      expect(result.current.canDeleteAccount).toBe(false);
+      expect(result.current.canSendDeletionLink).toBe(false);
+    }
+  }
+);
 
 it.each([
   [false, true, false, false, false],

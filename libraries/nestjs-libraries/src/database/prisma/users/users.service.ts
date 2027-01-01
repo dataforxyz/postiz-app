@@ -1,11 +1,17 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { UsersRepository } from '@gitroom/nestjs-libraries/database/prisma/users/users.repository';
-import { Integration, Provider, Role } from '@prisma/client';
+import { Integration, Prisma, Provider, Role } from '@prisma/client';
 import { UserDetailDto } from '@gitroom/nestjs-libraries/dtos/users/user.details.dto';
 import { EmailNotificationsDto } from '@gitroom/nestjs-libraries/dtos/users/email-notifications.dto';
 import { TimezoneDto } from '@gitroom/nestjs-libraries/dtos/users/timezone.dto';
 import { OrganizationRepository } from '@gitroom/nestjs-libraries/database/prisma/organizations/organization.repository';
 import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
+import { AutomationRepository } from '@gitroom/nestjs-libraries/database/prisma/automations/automation.repository';
 import { MediaRepository } from '@gitroom/nestjs-libraries/database/prisma/media/media.repository';
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
@@ -26,7 +32,8 @@ export class UsersService {
     private _integrationRepository: IntegrationRepository,
     private _notificationService: NotificationService,
     private _mediaRepository: MediaRepository,
-    private _integrationManager: IntegrationManager
+    private _integrationManager: IntegrationManager,
+    private _automationRepository: AutomationRepository
   ) {}
 
   private readonly _logger = new Logger(UsersService.name);
@@ -70,11 +77,7 @@ export class UsersService {
       );
 
     this._logger.log(
-      `User login switch performed by admin ${adminId}: account ${
-        kept.id
-      } login ${switched.email} -> ${kept.email}; account ${
-        switched.id
-      } login ${kept.email} -> ${switched.email}`
+      `User login switch performed by admin ${adminId}: account ${kept.id} login ${switched.email} -> ${kept.email}; account ${switched.id} login ${kept.email} -> ${switched.email}`
     );
 
     // the swap is already committed; a notification failure must not fail it
@@ -111,13 +114,33 @@ export class UsersService {
       ownedOrgs.map((org) => this._organizationRepository.getTeam(org.id))
     );
 
-    return ownedOrgs.filter(
-      (org, index) =>
-        !teams[index]?.users?.some(
+    return ownedOrgs.filter((org, index) => {
+      const team = teams[index]?.users;
+      if (
+        !team?.some(
+          (member) =>
+            member.user.id === userId && member.role === Role.SUPERADMIN
+        )
+      ) {
+        throw new ConflictException(
+          'Workspace ownership changed, please try again'
+        );
+      }
+      if (
+        team.some(
           (member) =>
             member.user.id !== userId && member.role === Role.SUPERADMIN
         )
-    );
+      ) {
+        return false;
+      }
+      if (org.users[0].disabled) {
+        throw new ConflictException(
+          'A disabled workspace owner cannot delete the workspace'
+        );
+      }
+      return true;
+    });
   }
 
   async getDeleteAccountInfo(userId: string) {
@@ -134,34 +157,30 @@ export class UsersService {
     };
   }
 
-  async deleteAccount(userId: string) {
+  private checkDeletionEnabled() {
+    if (process.env.ENABLE_SELF_SERVICE_ACCOUNT_DELETION !== 'true') {
+      throw new NotFoundException('Self-service account deletion is disabled');
+    }
+  }
+
+  async deleteAccount(userId: string, expectedOrganizationIds: string[]) {
+    this.checkDeletionEnabled();
     const deletedOrgs = await this.getOrgsToDeleteForAccount(userId);
-    const orgs = await this._organizationRepository.getOrgsByUserId(userId);
-
-    for (const org of orgs) {
-      if (deletedOrgs.some((deletedOrg) => deletedOrg.id === org.id)) {
-        const team = await this._organizationRepository.getTeam(org.id);
-        for (const member of team?.users || []) {
-          if (member.user.id !== userId) {
-            await this._organizationRepository.deleteTeamMember(
-              org.id,
-              member.user.id
-            );
-          }
-        }
-
-        const channels =
-          await this._integrationRepository.deleteIntegrationsForAccount(
-            org.id
-          );
-        await this.recordChannelPictures(org.id, channels);
-        await this._organizationRepository.deleteOrganization(org.id);
-      } else {
-        await this._organizationRepository.deleteTeamMember(org.id, userId);
-      }
+    const organizations = deletedOrgs.map((org) => org.id);
+    if (
+      organizations.length !== expectedOrganizationIds.length ||
+      organizations.some((id) => !expectedOrganizationIds.includes(id))
+    ) {
+      throw new ConflictException(
+        'Workspace ownership changed, please try again'
+      );
     }
 
-    await this._usersRepository.deleteAccount(userId);
+    await this._usersRepository.deleteAccount(
+      userId,
+      organizations,
+      await this.deleteChannels(organizations)
+    );
 
     this._logger.log(
       `Account ${userId} deleted, organizations removed: ${deletedOrgs
@@ -170,6 +189,63 @@ export class UsersService {
     );
 
     return { deletedOrgs };
+  }
+
+  // For an account deleted before its values were overwritten, can run again
+  async purgeDeletedAccount(userId: string, safetyNets: boolean) {
+    this.checkDeletionEnabled();
+    if (!(await this._usersRepository.isAccountDeleted(userId))) {
+      throw new ConflictException('This account is not deleted');
+    }
+    const organizations = (
+      await this._organizationRepository.getDeletedOrgsOfAccount(userId)
+    ).map((org) => org.id);
+
+    await this._usersRepository.overwriteDeletedAccount(userId, organizations, [
+      ...(await this.deleteChannels(organizations, true)),
+      ...(safetyNets ? await this.overwriteSafetyNets(organizations) : []),
+    ]);
+
+    return organizations;
+  }
+
+  // What a deleted account keeps as md5: the ids of its channels, they stop a
+  // trial from connecting them again, and the ones of the STOP answers
+  private async overwriteSafetyNets(organizations: string[]) {
+    const writes: Prisma.PrismaPromise<unknown>[] = [];
+    for (const org of organizations) {
+      const overwrite = await this._integrationRepository.overwriteChannelIds(
+        org
+      );
+      writes.push(
+        ...overwrite.writes,
+        ...(await this._automationRepository.overwriteOptOuts(
+          overwrite.accountIds
+        ))
+      );
+    }
+
+    return writes;
+  }
+
+  private async deleteChannels(organizations: string[], onlyLeft = false) {
+    const writes: Prisma.PrismaPromise<unknown>[] = [];
+    for (const org of organizations) {
+      const deletion =
+        await this._integrationRepository.deleteIntegrationsForAccount(
+          org,
+          onlyLeft
+        );
+      writes.push(
+        ...(await this.recordChannelPictures(org, deletion.channels)),
+        ...deletion.writes,
+        ...(await this._automationRepository.hashOptOuts(
+          deletion.channels.map((channel) => channel.internalId)
+        ))
+      );
+    }
+
+    return writes;
   }
 
   // The channels of a deleted account lose their picture, the older ones have
@@ -199,11 +275,12 @@ export class UsersService {
         await this._mediaRepository.getOrganizationMediaByPaths(org, pictures)
       ).map((media) => media.path);
 
-      for (const picture of pictures.filter((p) => !recorded.includes(p))) {
-        await this._mediaRepository.saveHiddenFile(org, picture);
-      }
+      return pictures
+        .filter((p) => !recorded.includes(p))
+        .map((picture) => this._mediaRepository.hiddenFileWrite(org, picture));
     } catch (err) {
       console.error(`Could not record the channel pictures of ${org}:`, err);
+      throw err;
     }
   }
 

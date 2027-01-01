@@ -38,6 +38,7 @@ interface VariableContextInterface {
   utmTracking?: boolean;
   datafast?: boolean;
   clippingEnabled?: boolean;
+  youtubeCommentsEnabled?: boolean;
   selfServiceAccountDeletion?: boolean;
   mediaProcessing: boolean;
   automations?: boolean;
@@ -85,6 +86,7 @@ const VariableContext = createContext({
   utmTracking: false,
   datafast: false,
   clippingEnabled: false,
+  youtubeCommentsEnabled: false,
   selfServiceAccountDeletion: false,
   mediaProcessing: false,
   automations: false,

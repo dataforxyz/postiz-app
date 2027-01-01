@@ -7,6 +7,7 @@ jest.mock('stripe', () =>
   jest.fn(() => ({
     subscriptions: { list: jest.fn(), cancel: jest.fn(), retrieve: jest.fn() },
     paymentMethods: { list: jest.fn(), detach: jest.fn() },
+    customers: { retrieve: jest.fn() },
     paymentIntents: {
       create: jest.fn(),
       confirm: jest.fn(),
@@ -42,6 +43,165 @@ jest.mock(
 import Stripe from 'stripe';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { StripeService } from './stripe.service';
+
+describe('Stripe account deletion', () => {
+  const stripe = (Stripe as unknown as jest.Mock).mock.results[0].value;
+  const org = { getOrgById: jest.fn() };
+  const subscription = {
+    deleteSubscription: jest.fn(),
+    deleteSubscriptionByOrgId: jest.fn(),
+  };
+  const service = new StripeService(
+    subscription as any,
+    org as any,
+    null,
+    null,
+    null
+  );
+  const keys = ['STRIPE_PUBLISHABLE_KEY', 'STRIPE_SECRET_KEY'] as const;
+  const original = keys.map((key) => process.env[key]);
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    for (const key of keys) process.env[key] = 'mock';
+    org.getOrgById.mockResolvedValue({
+      paymentId: 'cus_example',
+      deletedAt: new Date(),
+    });
+  });
+
+  afterEach(() => {
+    keys.forEach((key, i) => {
+      if (original[i] === undefined) delete process.env[key];
+      else process.env[key] = original[i];
+    });
+  });
+
+  it('cancels subscriptions beyond the first page even when the newest are closed', async () => {
+    org.getOrgById.mockResolvedValueOnce({
+      paymentId: 'cus_example',
+      deletedAt: null,
+    });
+    const pages = async function* () {
+      yield { status: 'canceled', id: 'closed' };
+      yield { status: 'incomplete_expired', id: 'expired' };
+      yield { status: 'active', id: 'older' };
+    };
+    stripe.subscriptions.list
+      .mockReturnValueOnce(pages())
+      .mockResolvedValueOnce({ data: [] });
+    stripe.subscriptions.cancel.mockResolvedValueOnce({ status: 'canceled' });
+    await service.cancelAllSubscriptions('org');
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(1);
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledWith('older');
+    expect(subscription.deleteSubscription).toHaveBeenCalledWith(
+      'cus_example',
+      'stripe'
+    );
+  });
+
+  it('requires confirmed cancellation on a legacy purge without triggering a plan change', async () => {
+    const active = [{ id: 'still-active', status: 'active' }];
+    stripe.subscriptions.list
+      .mockReturnValueOnce(active)
+      .mockReturnValueOnce(active)
+      .mockResolvedValueOnce({ data: [] });
+    stripe.subscriptions.cancel
+      .mockResolvedValueOnce({ status: 'active' })
+      .mockResolvedValueOnce({ status: 'canceled' });
+    await expect(service.cancelAllSubscriptions('org')).rejects.toThrow(
+      'did not confirm'
+    );
+    await service.cancelAllSubscriptions('org');
+    expect(stripe.subscriptions.cancel).toHaveBeenCalledTimes(2);
+    expect(subscription.deleteSubscription).not.toHaveBeenCalled();
+    expect(subscription.deleteSubscriptionByOrgId).not.toHaveBeenCalled();
+  });
+
+  it('only accepts a missing subscription when Stripe confirms customer deletion', async () => {
+    const missing = async function* () {
+      throw Object.assign(new Error('missing subscription'), {
+        code: 'resource_missing',
+      });
+    };
+    stripe.subscriptions.list
+      .mockReturnValueOnce(missing())
+      .mockReturnValueOnce(missing());
+    stripe.customers.retrieve
+      .mockResolvedValueOnce({ deleted: false })
+      .mockResolvedValueOnce({ deleted: true });
+    await expect(service.cancelAllSubscriptions('org')).rejects.toThrow(
+      'missing subscription'
+    );
+    await expect(
+      service.cancelAllSubscriptions('org')
+    ).resolves.toBeUndefined();
+    expect(subscription.deleteSubscription).not.toHaveBeenCalled();
+  });
+
+  it('retires a locally granted plan only in its own organization', async () => {
+    org.getOrgById.mockResolvedValueOnce({ paymentId: 'local-user' });
+    await service.cancelAllSubscriptions('org');
+    expect(subscription.deleteSubscriptionByOrgId).toHaveBeenCalledWith(
+      'org',
+      'stripe'
+    );
+    expect(subscription.deleteSubscription).not.toHaveBeenCalled();
+    expect(stripe.subscriptions.list).not.toHaveBeenCalled();
+    expect(stripe.invoices.list).not.toHaveBeenCalled();
+  });
+
+  it('detaches every page and leaves a failed cleanup retryable', async () => {
+    stripe.paymentMethods.list
+      .mockResolvedValueOnce({ data: [{ id: 'first' }], has_more: true })
+      .mockResolvedValueOnce({ data: [{ id: 'second' }], has_more: false })
+      .mockResolvedValueOnce({ data: [{ id: 'second' }], has_more: false });
+    stripe.paymentMethods.detach
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('provider unavailable'))
+      .mockResolvedValueOnce({});
+    await expect(service.removePaymentMethods('org')).rejects.toThrow(
+      'provider unavailable'
+    );
+    await service.removePaymentMethods('org');
+    expect(stripe.paymentMethods.detach.mock.calls).toEqual([
+      ['first'],
+      ['second'],
+      ['second'],
+    ]);
+  });
+
+  it('keeps the customer reference on ambiguous provider errors', async () => {
+    stripe.paymentMethods.list.mockRejectedValue({ code: 'resource_missing' });
+    stripe.customers.retrieve
+      .mockResolvedValueOnce({ deleted: false })
+      .mockResolvedValueOnce({ deleted: true });
+    await expect(service.removePaymentMethods('org')).rejects.toMatchObject({
+      code: 'resource_missing',
+    });
+    await expect(service.removePaymentMethods('org')).resolves.toBeUndefined();
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+  });
+
+  it('does not remove payment methods for a live org or skip a customer when unconfigured', async () => {
+    org.getOrgById.mockResolvedValueOnce({
+      paymentId: 'cus_example',
+      deletedAt: null,
+    });
+    await expect(service.removePaymentMethods('org')).rejects.toThrow(
+      'active organization'
+    );
+    delete process.env.STRIPE_SECRET_KEY;
+    await expect(service.removePaymentMethods('org')).rejects.toThrow(
+      'Stripe is unavailable'
+    );
+    await expect(service.cancelAllSubscriptions('org')).rejects.toThrow(
+      'Stripe is unavailable'
+    );
+    expect(stripe.paymentMethods.list).not.toHaveBeenCalled();
+    expect(stripe.paymentMethods.detach).not.toHaveBeenCalled();
+  });
+});
 
 describe('Stripe trial card checks', () => {
   const stripe = (Stripe as unknown as jest.Mock).mock.results[0].value;

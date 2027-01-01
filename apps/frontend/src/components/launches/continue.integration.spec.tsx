@@ -33,6 +33,7 @@ jest.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams('added=tumblr&continue=login'),
 }));
 jest.mock('@gitroom/frontend/components/layout/redirect', () => ({
+  ...jest.requireActual('@gitroom/frontend/components/layout/redirect'),
   Redirect: ({ url }: { url: string }) => <a href={url}>Return</a>,
 }));
 jest.mock('@gitroom/frontend/components/layout/top.tip', () => ({
@@ -114,6 +115,34 @@ describe('connect links and the two-step picker', () => {
     mockFetch.mockReset();
     mockPush.mockReset();
     mockOpenModal.mockReset();
+  });
+
+  it('opens a local return as a document and cancels obsolete redirect timers', () => {
+    const { Redirect } =
+      jest.requireActual<typeof import('../layout/redirect')>(
+        '../layout/redirect'
+      );
+    jest.useFakeTimers();
+    const previousURL = window.location.href;
+    try {
+      const { rerender, unmount } = render(
+        <Redirect url={returnURL} delay={3000} />
+      );
+      rerender(<Redirect url="#connected" delay={3000} />);
+      act(() => {
+        jest.advanceTimersByTime(3000);
+      });
+      expect(window.location.hash).toBe('#connected');
+      rerender(<Redirect url={returnURL} delay={3000} />);
+      unmount();
+      act(() => {
+        jest.advanceTimersByTime(3000);
+      });
+      expect(mockPush).not.toHaveBeenCalled();
+    } finally {
+      window.history.replaceState(null, '', previousURL);
+      jest.useRealTimers();
+    }
   });
 
   it('shows the pending login’s primary blog on resume and keeps other connected blogs hidden', async () => {
@@ -205,6 +234,28 @@ describe('connect links and the two-step picker', () => {
     start();
     await screen.findByText(/couldn't find any business/i);
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the callback state and fragment when the channel picker is cancelled', async () => {
+    mockFetch.mockResolvedValueOnce(
+      response(201, { ...login, pages: [], returnURL })
+    );
+    start();
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Back to Postiz' })
+    );
+    expect(mockPush).toHaveBeenCalledTimes(1);
+    const url = new URL(mockPush.mock.calls[0][0]);
+    expect(url.hash).toBe('#channels');
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      org: 'demo',
+      state: 'a+b',
+      status: 'error',
+      message: 'Channel setup cancelled',
+      failed: 'facebook',
+      msg: 'Channel setup cancelled',
+    });
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 

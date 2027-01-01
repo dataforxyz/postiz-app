@@ -603,11 +603,24 @@ export class InstagramProvider
     const [accessToken, userToken] = token.split('___');
     const seenPageIds = new Set<string>();
     const allFacebookPages: any[] = [];
+    // Keep credentials and request details out of provider diagnostics.
+    const errors: { code?: number; subcode?: number }[] = [];
+    const recordError = (error: { code?: number; error_subcode?: number }) =>
+      errors.push({
+        code: typeof error.code === 'number' ? error.code : undefined,
+        subcode:
+          typeof error.error_subcode === 'number'
+            ? error.error_subcode
+            : undefined,
+      });
 
     const fetchPaginated = async (startUrl: string) => {
       let nextUrl: string | undefined = startUrl;
       while (nextUrl) {
         const response = await (await fetch(nextUrl)).json();
+        if (response.error) {
+          recordError(response.error);
+        }
         if (response.data) {
           for (const page of response.data) {
             if (!seenPageIds.has(page.id)) {
@@ -633,7 +646,10 @@ export class InstagramProvider
         | undefined = `${FACEBOOK_GRAPH}/me/businesses?access_token=${accessToken}`;
 
       while (bizUrl) {
-        const bizResponse = await (await fetch(bizUrl)).json();
+        const bizResponse = await(await fetch(bizUrl)).json();
+        if (bizResponse.error) {
+          recordError(bizResponse.error);
+        }
         if (bizResponse.data) {
           for (const business of bizResponse.data) {
             try {
@@ -675,6 +691,14 @@ export class InstagramProvider
           };
         })
     );
+
+    if (!onlyConnectedAccounts.length) {
+      console.log(
+        `Instagram listed no accounts to select: ${
+          allFacebookPages.length
+        } Pages without an Instagram account, errors ${JSON.stringify(errors)}`
+      );
+    }
 
     return onlyConnectedAccounts.map((p: any) => ({
       pageId: p.pageId,
