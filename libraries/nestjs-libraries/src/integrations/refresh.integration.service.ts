@@ -12,6 +12,8 @@ import {
   RefreshTokenRejected,
 } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 
+const ANALYTICS_REFRESH_DEADLINE = 60_000;
+
 @Injectable()
 export class RefreshIntegrationService {
   private analyticsRefreshes = new Map<
@@ -40,9 +42,21 @@ export class RefreshIntegrationService {
       return running;
     }
 
-    const refresh = this.refreshOrThrow(integration).finally(() =>
-      this.analyticsRefreshes.delete(integration.id)
-    );
+    // Readers stop waiting after a while, but the refresh itself carries on so
+    // that tokens arriving late are still saved.
+    let deadline: NodeJS.Timeout;
+    const refresh = Promise.race([
+      this.refreshOrThrow(integration),
+      new Promise<never>((_, reject) => {
+        deadline = setTimeout(
+          () => reject(new Error('The token refresh took too long')),
+          ANALYTICS_REFRESH_DEADLINE
+        );
+      }),
+    ]).finally(() => {
+      clearTimeout(deadline);
+      this.analyticsRefreshes.delete(integration.id);
+    });
     this.analyticsRefreshes.set(integration.id, refresh);
     return refresh;
   }
@@ -50,9 +64,18 @@ export class RefreshIntegrationService {
   private async refreshOrThrow(
     integration: Integration
   ): Promise<false | AuthTokenDetails> {
-    const alreadySaved = await this.tokensSavedSince(integration);
-    if (alreadySaved) {
-      return alreadySaved;
+    const before = await this.reload(integration);
+    if (
+      !before ||
+      before.deletedAt ||
+      before.disabled ||
+      before.refreshNeeded ||
+      before.inBetweenSteps
+    ) {
+      return false;
+    }
+    if (before.token !== integration.token) {
+      return this.savedTokens(before);
     }
 
     try {
@@ -66,9 +89,9 @@ export class RefreshIntegrationService {
       }
 
       // Posting may have used this refresh token first and saved new ones.
-      const savedByAnother = await this.tokensSavedSince(integration);
-      if (savedByAnother) {
-        return savedByAnother;
+      const after = await this.reload(integration);
+      if (after && !after.deletedAt && after.token !== integration.token) {
+        return this.savedTokens(after);
       }
 
       await this._integrationService.disconnectChannel(
@@ -79,31 +102,21 @@ export class RefreshIntegrationService {
     }
   }
 
-  private async tokensSavedSince(
-    integration: Integration
-  ): Promise<false | AuthTokenDetails> {
-    const latest = await this._integrationService.getIntegrationById(
+  private reload(integration: Integration) {
+    return this._integrationService.getIntegrationById(
       integration.organizationId,
       integration.id
     );
-    if (
-      !latest ||
-      latest.token === integration.token ||
-      latest.refreshNeeded ||
-      latest.disabled ||
-      latest.deletedAt ||
-      latest.inBetweenSteps
-    ) {
-      return false;
-    }
+  }
 
+  private savedTokens(integration: Integration): AuthTokenDetails {
     return {
-      id: latest.internalId,
-      name: latest.name,
-      accessToken: latest.token,
-      refreshToken: latest.refreshToken || '',
-      picture: latest.picture || '',
-      username: latest.profile || '',
+      id: integration.internalId,
+      name: integration.name,
+      accessToken: integration.token,
+      refreshToken: integration.refreshToken || '',
+      picture: integration.picture || '',
+      username: integration.profile || '',
     };
   }
 
@@ -136,12 +149,25 @@ export class RefreshIntegrationService {
       return false as const;
     }
 
+    if (throwOnFailure) {
+      // The user may have reconnected or deleted the channel in the meantime.
+      const latest = await this.reload(integration);
+      if (!latest || latest.deletedAt) {
+        return false as const;
+      }
+      if (latest.token !== integration.token) {
+        return this.savedTokens(latest);
+      }
+    }
+
     await this._integrationService.createOrUpdateIntegration(
       undefined,
       !!socialProvider.oneTimeToken,
       integration.organizationId,
       integration.name,
-      integration.picture!,
+      // A picture is uploaded again before the tokens are saved, and a failed
+      // upload would lose a refresh token the platform has just replaced.
+      throwOnFailure ? undefined : integration.picture!,
       'social',
       integration.internalId,
       integration.providerIdentifier,
@@ -199,6 +225,10 @@ export class RefreshIntegrationService {
         }
         throw err;
       });
+
+    if (throwOnFailure && refresh && !refresh.accessToken) {
+      throw new Error('The token refresh returned no access token');
+    }
 
     if (!refresh || !refresh.accessToken) {
       await this._integrationService.disconnectChannel(

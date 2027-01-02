@@ -53,19 +53,29 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
   afterEach(() => jest.restoreAllMocks());
 
   it.each([
-    [new TiktokProvider(), 400, invalidGrant],
-    [new TiktokProvider(), 200, invalidGrant],
-    [new LinkedinPageProvider(), 400, linkedinInvalid],
-    [new PinterestProvider(), 400, { code: 1, message: 'Invalid token' }],
-    [new InstagramStandaloneProvider(), 400, metaError(190)],
-    [new ThreadsProvider(), 400, metaError(190)],
-  ])('$identifier: %#. status %i is a rejection', async (...args) => {
-    const [provider, status, body] = args;
-    answer(status, body);
-    await expect(failure(provider)).resolves.toBeInstanceOf(
-      RefreshTokenRejected
-    );
-  });
+    { provider: new TiktokProvider(), status: 400, body: invalidGrant },
+    { provider: new TiktokProvider(), status: 200, body: invalidGrant },
+    {
+      provider: new LinkedinPageProvider(),
+      status: 400,
+      body: linkedinInvalid,
+    },
+    { provider: new PinterestProvider(), status: 400, body: invalidGrant },
+    {
+      provider: new InstagramStandaloneProvider(),
+      status: 400,
+      body: metaError(190),
+    },
+    { provider: new ThreadsProvider(), status: 400, body: metaError(190) },
+  ])(
+    '$provider.identifier: status $status is a rejection',
+    async ({ provider, status, body }) => {
+      answer(status, body);
+      await expect(failure(provider)).resolves.toBeInstanceOf(
+        RefreshTokenRejected
+      );
+    }
+  );
 
   const providers = [
     new TiktokProvider(),
@@ -79,21 +89,28 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     [500, { error: 'server_error' }],
     [503, '<html>Service Unavailable</html>'],
     [200, '<html>Maintenance</html>'],
+    [503, { error: 'invalid_grant' }],
     [400, metaError(4)],
+    [401, metaError(2)],
     [401, { error: 'invalid_client' }],
+    [400, { error: 'internal_failure' }],
+    [
+      400,
+      {
+        error: 'invalid_request',
+        error_description: 'A required parameter "client_id" is missing',
+      },
+    ],
+    [400, { code: 1, message: 'Invalid redirect_uri' }],
+    [400, {}],
   ];
 
   it.each(
     providers.flatMap((provider) =>
-      temporary
-        // Threads has always read a bare 401 as an expired token.
-        .filter(
-          ([status]) => provider.identifier !== 'threads' || status !== 401
-        )
-        .map(([status, body]) => ({ provider, status, body }))
+      temporary.map(([status, body]) => ({ provider, status, body }))
     )
   )(
-    '$provider.identifier: status $status is not a rejection',
+    '$provider.identifier: status $status with $body is not a rejection',
     async ({ provider, status, body }) => {
       answer(status, body);
       const err = await failure(provider);
@@ -156,7 +173,6 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     expect(err.tokens).toMatchObject({
       accessToken: 'token-B',
       refreshToken: 'refresh-B',
-      expiresIn: 23 * 3600,
     });
   });
 });

@@ -391,6 +391,11 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
+    // Don't refresh, and maybe disconnect, a channel that has nothing to read.
+    if (!integrationProvider?.analytics) {
+      return [];
+    }
+
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
     const tokenAlreadyRotated =

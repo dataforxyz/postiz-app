@@ -1,4 +1,3 @@
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import type { AuthTokenDetails } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import {
   isMetaTokenExpiredOrRevoked,
@@ -23,31 +22,25 @@ export class RefreshedWithoutProfile extends Error {
   }
 }
 
-// A 400 with one of these is about the platform or our app, not the user's token.
-const NOT_ABOUT_THE_TOKEN = [
-  'server_error',
-  'internal_error',
-  'temporarily_unavailable',
-  'rate_limit_exceeded',
-  'invalid_client',
-  'unauthorized_client',
-  'unsupported_grant_type',
-  'invalid_scope',
-];
+// LinkedIn answers a dead refresh token with the same invalid_request code it
+// uses for malformed requests, so only the description tells them apart.
+const REJECTED_DESCRIPTION =
+  /refresh[ _]token[^.]*\b(invalid|expired|revoked)\b|\b(invalid|expired|revoked)\b[^.]*refresh[ _]token/i;
 
 export function tokenRefreshError(status: number, body: any): Error {
-  const code = body?.error;
   const metaError = parseMetaGraphError(JSON.stringify(body ?? null));
-  const rejected = metaError
-    ? isMetaTokenExpiredOrRevoked(metaError)
-    : code === 'invalid_grant' ||
-      (status === 400 &&
-        !!body &&
-        typeof body === 'object' &&
-        !NOT_ABOUT_THE_TOKEN.includes(code));
+  const code = metaError?.code ?? body?.error ?? body?.code;
+  const rejected =
+    status !== 429 &&
+    status < 500 &&
+    (code === 'invalid_grant' ||
+      isMetaTokenExpiredOrRevoked(metaError) ||
+      REJECTED_DESCRIPTION.test(
+        body?.error_description ?? body?.message ?? ''
+      ));
 
   const message = `Token refresh failed with status ${status} (${
-    metaError?.code ?? code ?? 'no error code'
+    code ?? 'no error code'
   })`;
   return rejected ? new RefreshTokenRejected(message) : new Error(message);
 }
@@ -66,10 +59,11 @@ export function throwGoogleRefreshError(err: any): never {
     : err;
 }
 
-// Threads refreshes through SocialAbstract.fetch, which has read the response.
+// Threads refreshes through SocialAbstract.fetch, which has read the response
+// and treats any unknown 401 as an expired token.
 export function throwThreadsRefreshError(err: any): never {
   const metaError = parseMetaGraphError(err?.details?.[0]?.json ?? '');
-  throw err instanceof RefreshToken || isMetaTokenExpiredOrRevoked(metaError)
+  throw isMetaTokenExpiredOrRevoked(metaError)
     ? new RefreshTokenRejected(err.message)
     : err;
 }

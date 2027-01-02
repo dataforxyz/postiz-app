@@ -543,6 +543,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         providerIdentifier: 'tiktok',
         token: 'token-A',
         refreshToken: 'refresh-A',
+        picture: 'https://example.com/picture.jpg',
       });
       const renewed = {
         id: '',
@@ -635,6 +636,73 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           integrationRepository.createOrUpdateIntegration.mock.calls[0]
         ).toEqual(expect.arrayContaining(['token-B', 'refresh-B', 3600]));
       });
+
+      it('saves replaced tokens without uploading the picture again', async () => {
+        const uploadSimple = jest.fn().mockRejectedValue(new Error('storage'));
+        (integrationService as any).storage = { uploadSimple };
+
+        await expect(read()).resolves.toEqual(views);
+        expect(uploadSimple).not.toHaveBeenCalled();
+        expect(
+          integrationRepository.createOrUpdateIntegration
+        ).toHaveBeenCalledTimes(1);
+      });
+
+      it('never refreshes a channel whose platform has no channel analytics', async () => {
+        integrationManager.getSocialIntegration.mockReturnValue({
+          refreshToken,
+        });
+        await expect(read()).resolves.toEqual([]);
+        expect(refreshToken).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
+
+      it('keeps the channel when a refresh returns no access token', async () => {
+        refreshToken.mockResolvedValue({ ...renewed, accessToken: undefined });
+        await expect(read()).resolves.toEqual([]);
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
+
+      it('stops waiting for a hung refresh but still saves its tokens', async () => {
+        jest.useFakeTimers();
+        try {
+          let answer: (tokens: typeof renewed) => void;
+          refreshToken.mockReturnValueOnce(
+            new Promise((resolve) => (answer = resolve))
+          );
+          const first = read();
+          await jest.advanceTimersByTimeAsync(60_000);
+          await expect(first).resolves.toEqual([]);
+
+          answer!(renewed);
+          await jest.advanceTimersByTimeAsync(0);
+          expect(
+            integrationRepository.createOrUpdateIntegration
+          ).toHaveBeenCalledTimes(1);
+
+          await expect(read()).resolves.toEqual(views);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it.each([
+        ['reconnected', { token: 'token-C' }, views],
+        ['deleted', { deletedAt: new Date() }, []],
+      ])(
+        'does not overwrite a channel %s during the refresh',
+        async (_name, change, result) => {
+          integrationRepository.getIntegrationById
+            .mockResolvedValueOnce({ ...expired })
+            .mockResolvedValueOnce({ ...expired })
+            .mockResolvedValueOnce({ ...expired, ...change });
+          await expect(read()).resolves.toEqual(result);
+          expect(refreshToken).toHaveBeenCalledTimes(1);
+          expect(
+            integrationRepository.createOrUpdateIntegration
+          ).not.toHaveBeenCalled();
+        }
+      );
 
       it('uses a refresh token once across parallel reads', async () => {
         await expect(Promise.all([read(), read(), read()])).resolves.toEqual([
