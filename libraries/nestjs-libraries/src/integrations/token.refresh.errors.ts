@@ -24,8 +24,9 @@ export class RefreshedWithoutProfile extends Error {
 
 // LinkedIn answers a dead refresh token with the same invalid_request code it
 // uses for malformed requests, so only the description tells them apart.
+// Pinterest sends a numeric code it does not document.
 const REJECTED_DESCRIPTION =
-  /refresh[ _]token[^.]*\b(invalid|expired|revoked)\b|\b(invalid|expired|revoked)\b[^.]*refresh[ _]token/i;
+  /refresh[ _]token (is |has )?(been )?(invalid|expired|revoked)|(invalid|expired|revoked) refresh[ _]token/i;
 
 export function tokenRefreshError(status: number, body: any): Error {
   const metaError = parseMetaGraphError(JSON.stringify(body ?? null));
@@ -35,9 +36,10 @@ export function tokenRefreshError(status: number, body: any): Error {
     status < 500 &&
     (code === 'invalid_grant' ||
       isMetaTokenExpiredOrRevoked(metaError) ||
-      REJECTED_DESCRIPTION.test(
-        body?.error_description ?? body?.message ?? ''
-      ));
+      ((code === 'invalid_request' || typeof code === 'number') &&
+        REJECTED_DESCRIPTION.test(
+          body?.error_description ?? body?.message ?? ''
+        )));
 
   const message = `Token refresh failed with status ${status} (${
     code ?? 'no error code'

@@ -12,7 +12,15 @@ import {
   RefreshTokenRejected,
 } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 
-const ANALYTICS_REFRESH_DEADLINE = 60_000;
+const READER_DEADLINE = 60_000;
+// Longer than our HTTP clients wait, for the ones that never give up.
+const FORGET_HUNG_REFRESH = 15 * 60_000;
+
+const isUsable = (integration: Integration) =>
+  !integration.deletedAt &&
+  !integration.disabled &&
+  !integration.refreshNeeded &&
+  !integration.inBetweenSteps;
 
 @Injectable()
 export class RefreshIntegrationService {
@@ -33,45 +41,58 @@ export class RefreshIntegrationService {
    * only disconnected when the platform rejects the refresh token. Any other
    * failure is thrown, so a later read can try again.
    */
-  refreshForAnalytics(
+  async refreshForAnalytics(
     integration: Integration
   ): Promise<false | AuthTokenDetails> {
     // Some platforms accept a refresh token once, so parallel reads share it.
-    const running = this.analyticsRefreshes.get(integration.id);
-    if (running) {
-      return running;
+    // With one-time tokens, so do all the channels behind the same login.
+    const { oneTimeToken } = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
+    const key =
+      oneTimeToken && integration.rootInternalId
+        ? `${integration.organizationId}:${integration.rootInternalId}`
+        : integration.id;
+
+    // A reader that gives up must not start a second refresh. The first one may
+    // already have used the refresh token without having saved the new one.
+    let refresh = this.analyticsRefreshes.get(key);
+    if (!refresh) {
+      refresh = this.refreshOrThrow(integration);
+      this.analyticsRefreshes.set(key, refresh);
+
+      const forget = () => {
+        clearTimeout(hung);
+        if (this.analyticsRefreshes.get(key) === refresh) {
+          this.analyticsRefreshes.delete(key);
+        }
+      };
+      const hung = setTimeout(forget, FORGET_HUNG_REFRESH);
+      hung.unref();
+      refresh.then(forget, forget);
     }
 
-    // Readers stop waiting after a while, but the refresh itself carries on so
-    // that tokens arriving late are still saved.
     let deadline: NodeJS.Timeout;
-    const refresh = Promise.race([
-      this.refreshOrThrow(integration),
-      new Promise<never>((_, reject) => {
-        deadline = setTimeout(
-          () => reject(new Error('The token refresh took too long')),
-          ANALYTICS_REFRESH_DEADLINE
-        );
-      }),
-    ]).finally(() => {
-      clearTimeout(deadline);
-      this.analyticsRefreshes.delete(integration.id);
-    });
-    this.analyticsRefreshes.set(integration.id, refresh);
-    return refresh;
+    try {
+      return await Promise.race([
+        refresh,
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(
+            () => reject(new Error('The token refresh took too long')),
+            READER_DEADLINE
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(deadline!);
+    }
   }
 
   private async refreshOrThrow(
     integration: Integration
   ): Promise<false | AuthTokenDetails> {
     const before = await this.reload(integration);
-    if (
-      !before ||
-      before.deletedAt ||
-      before.disabled ||
-      before.refreshNeeded ||
-      before.inBetweenSteps
-    ) {
+    if (!before || !isUsable(before)) {
       return false;
     }
     if (before.token !== integration.token) {
@@ -90,8 +111,8 @@ export class RefreshIntegrationService {
 
       // Posting may have used this refresh token first and saved new ones.
       const after = await this.reload(integration);
-      if (after && !after.deletedAt && after.token !== integration.token) {
-        return this.savedTokens(after);
+      if (after && after.token !== integration.token) {
+        return isUsable(after) && this.savedTokens(after);
       }
 
       await this._integrationService.disconnectChannel(
@@ -156,7 +177,7 @@ export class RefreshIntegrationService {
         return false as const;
       }
       if (latest.token !== integration.token) {
-        return this.savedTokens(latest);
+        return isUsable(latest) && this.savedTokens(latest);
       }
     }
 
@@ -240,7 +261,10 @@ export class RefreshIntegrationService {
       return false;
     }
 
+    // For providers that can refresh, reConnect returns the same access token,
+    // so analytics need not risk losing the new tokens on another request.
     if (
+      throwOnFailure ||
       !socialProvider.reConnect ||
       integration.rootInternalId === integration.internalId
     ) {

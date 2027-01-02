@@ -60,7 +60,16 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
       status: 400,
       body: linkedinInvalid,
     },
-    { provider: new PinterestProvider(), status: 400, body: invalidGrant },
+    {
+      provider: new PinterestProvider(),
+      status: 400,
+      body: { code: 1, message: 'Your refresh token has expired' },
+    },
+    {
+      provider: new PinterestProvider(),
+      status: 400,
+      body: { code: 1, message: 'Invalid refresh token' },
+    },
     {
       provider: new InstagramStandaloneProvider(),
       status: 400,
@@ -94,6 +103,13 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     [401, metaError(2)],
     [401, { error: 'invalid_client' }],
     [400, { error: 'internal_failure' }],
+    [
+      400,
+      {
+        error: 'invalid_client',
+        error_description: 'Invalid client credentials for refresh_token grant',
+      },
+    ],
     [
       400,
       {
@@ -160,19 +176,22 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     }
   );
 
-  it('keeps the new TikTok tokens when loading the profile fails', async () => {
-    jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValueOnce(
-        Response.json({ access_token: 'token-B', refresh_token: 'refresh-B' })
-      )
-      .mockResolvedValueOnce(new Response('Bad Gateway', { status: 502 }));
+  it.each([new TiktokProvider(), new LinkedinPageProvider()])(
+    '$identifier: keeps the new tokens when loading the profile fails',
+    async (provider) => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          Response.json({ access_token: 'token-B', refresh_token: 'refresh-B' })
+        )
+        .mockResolvedValueOnce(new Response('Bad Gateway', { status: 502 }));
 
-    const err = await failure(new TiktokProvider());
-    expect(err).toBeInstanceOf(RefreshedWithoutProfile);
-    expect(err.tokens).toMatchObject({
-      accessToken: 'token-B',
-      refreshToken: 'refresh-B',
-    });
-  });
+      const err = await failure(provider);
+      expect(err).toBeInstanceOf(RefreshedWithoutProfile);
+      expect(err.tokens).toMatchObject({
+        accessToken: 'token-B',
+        refreshToken: 'refresh-B',
+      });
+    }
+  );
 });

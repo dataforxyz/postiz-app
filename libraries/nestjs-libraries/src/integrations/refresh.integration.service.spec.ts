@@ -674,6 +674,15 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           await jest.advanceTimersByTimeAsync(60_000);
           await expect(first).resolves.toEqual([]);
 
+          // The platform may have retired refresh-A, so it is not sent again.
+          const second = read();
+          await jest.advanceTimersByTimeAsync(60_000);
+          await expect(second).resolves.toEqual([]);
+          expect(refreshToken).toHaveBeenCalledTimes(1);
+          expect(
+            integrationRepository.disconnectChannel
+          ).not.toHaveBeenCalled();
+
           answer!(renewed);
           await jest.advanceTimersByTimeAsync(0);
           expect(
@@ -688,6 +697,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
       it.each([
         ['reconnected', { token: 'token-C' }, views],
+        ['being reconnected', { token: 'temp', inBetweenSteps: true }, []],
         ['deleted', { deletedAt: new Date() }, []],
       ])(
         'does not overwrite a channel %s during the refresh',
@@ -703,6 +713,45 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           ).not.toHaveBeenCalled();
         }
       );
+
+      it('forgets a refresh that never finishes', async () => {
+        jest.useFakeTimers();
+        try {
+          refreshToken.mockReturnValueOnce(new Promise(() => undefined));
+          const first = read();
+          await jest.advanceTimersByTimeAsync(15 * 60_000);
+          await expect(first).resolves.toEqual([]);
+          await expect(read()).resolves.toEqual(views);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('shares one refresh between pages behind the same one-time login', async () => {
+        const reConnect = jest.fn().mockRejectedValue(new Error('offline'));
+        integrationManager.getSocialIntegration.mockReturnValue({
+          oneTimeToken: true,
+          refreshToken,
+          reConnect,
+        });
+        const page = (id: string) => ({
+          ...expired,
+          id,
+          internalId: id,
+          rootInternalId: 'member',
+        });
+
+        const results = await Promise.all([
+          refreshService.refreshForAnalytics(page('page-1')),
+          refreshService.refreshForAnalytics(page('page-2')),
+        ]);
+
+        expect(results).toEqual([renewed, renewed]);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+        expect(
+          integrationRepository.createOrUpdateIntegration
+        ).toHaveBeenCalledTimes(1);
+      });
 
       it('uses a refresh token once across parallel reads', async () => {
         await expect(Promise.all([read(), read(), read()])).resolves.toEqual([
