@@ -94,9 +94,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
     describe('with two admins of the same LinkedIn pages', () => {
       const row = (page: string, login: string) => ({
         id: page,
+        providerIdentifier: 'linkedin-page',
         organizationId: 'org-1',
         internalId: page,
-        rootInternalId: login,
+        rootInternalId: login as string | null,
         token: `${login}-old`,
         refreshToken: `${login}-refresh-old`,
       });
@@ -153,7 +154,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
               .filter(
                 (r) =>
                   r.id !== where.id.not &&
-                  r.rootInternalId === where.rootInternalId
+                  r.rootInternalId === where.rootInternalId &&
+                  r.providerIdentifier.startsWith(
+                    where.providerIdentifier.startsWith
+                  )
               )
               .forEach((r) => Object.assign(r, data)),
         };
@@ -202,14 +206,33 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         ]);
       });
 
-      it('does not give a late posting refresh to the channels of the new login', async () => {
+      it('does not keep the refresh token of an old page without a recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await reconnect('a', 'bob');
+        expect(tokens()[0]).toBe('bob: bob-new, ');
+      });
+
+      it('shares tokens with personal LinkedIn channels but not with other platforms', async () => {
+        rows[0].providerIdentifier = 'linkedin';
+        rows[1].providerIdentifier = 'telegram';
+        rows.push(row('d', 'alice'));
+        await reconnect('d', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'alice: alice-new, alice-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-old, bob-refresh-old',
+          'alice: alice-new, alice-refresh-new',
+        ]);
+      });
+
+      const lateRefresh = async (refreshToken?: string) => {
         const provider = {
           oneTimeToken: true,
           refreshToken: jest.fn(async () => {
             await reconnect('a', 'bob', 'bob-refresh-new');
             return {
               accessToken: 'alice-late',
-              refreshToken: 'alice-refresh-late',
+              refreshToken,
               expiresIn: 3600,
             };
           }),
@@ -220,11 +243,46 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           {} as any
         );
         await service.refresh({ ...rows[0] } as any);
+      };
+
+      it('does not give a late posting refresh to the channels of the new login', async () => {
+        await lateRefresh('alice-refresh-late');
         expect(tokens()).toEqual([
           'alice: alice-late, alice-refresh-late',
           'alice: alice-late, alice-refresh-late',
           'bob: bob-new, bob-refresh-new',
         ]);
+      });
+
+      it('does the same when the page had no recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await lateRefresh('alice-refresh-late');
+        expect(tokens()).toEqual([
+          'a: alice-late, alice-refresh-late',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('keeps the stored refresh token when posting gets no new one', async () => {
+        for (const login of ['alice', null]) {
+          rows[1].rootInternalId = login;
+          const service = new RefreshIntegrationService(
+            {
+              getSocialIntegration: () => ({
+                oneTimeToken: true,
+                refreshToken: async () => ({ accessToken: 'renewed' }),
+              }),
+            } as any,
+            repository as any,
+            {} as any
+          );
+          await service.refresh({ ...rows[1] } as any);
+          expect(rows[1]).toMatchObject({
+            token: 'renewed',
+            refreshToken: 'alice-refresh-old',
+          });
+        }
       });
 
       it('remembers the login of a page that has to be created again', async () => {
@@ -580,6 +638,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       const ytIntegration = makeIntegration({
         id: 'yt-1',
         providerIdentifier: 'youtube',
+        rootInternalId: 'google-user',
       });
 
       integrationRepository.needsToBeRefreshed.mockResolvedValue([
@@ -628,6 +687,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       expect(
         integrationRepository.createOrUpdateIntegration
       ).toHaveBeenCalledTimes(1);
+      // The last argument says which login the tokens belong to.
+      expect(
+        integrationRepository.createOrUpdateIntegration.mock.calls[0][16]
+      ).toBe('google-user');
     });
 
     it('checkAnalytics skips unavailable integrations, avoids proactive refresh on page tokens, and bounds RefreshToken retry', async () => {

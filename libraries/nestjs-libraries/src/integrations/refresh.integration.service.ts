@@ -206,7 +206,7 @@ export class RefreshIntegrationService {
       undefined,
       undefined,
       // Another admin may have reconnected the page in the meantime.
-      integration.rootInternalId ?? undefined
+      integration.rootInternalId || integration.internalId
     );
 
     return refresh;

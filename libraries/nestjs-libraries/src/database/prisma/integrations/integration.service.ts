@@ -288,7 +288,7 @@ export class IntegrationService {
         undefined,
         undefined,
         undefined,
-        integration.rootInternalId ?? undefined
+        integration.rootInternalId || integration.internalId
       );
     }
   }

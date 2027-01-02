@@ -254,17 +254,18 @@ export class IntegrationRepository {
         }
       : {};
     // Platforms may leave it out when the stored one is still valid, but a
-    // stored one from another login would bring that login back.
+    // stored one from another login would bring that login back. Old channels
+    // have no login recorded, so they only match themselves.
     const newRefreshToken = refreshToken ? { refreshToken } : {};
-    const previousLogin =
+    const previous =
       rootInternalId && !refreshToken
-        ? (
-            await this._integration.model.integration.findFirst({
-              where: { organizationId: org, internalId },
-              select: { rootInternalId: true },
-            })
-          )?.rootInternalId
-        : undefined;
+        ? await this._integration.model.integration.findFirst({
+            where: { organizationId: org, internalId },
+            select: { rootInternalId: true },
+          })
+        : null;
+    const sameLogin =
+      !previous || (previous.rootInternalId || internalId) === rootInternalId;
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -313,9 +314,7 @@ export class IntegrationRepository {
         providerIdentifier: provider,
         token,
         ...newRefreshToken,
-        ...(previousLogin && previousLogin !== rootInternalId
-          ? { refreshToken: '' }
-          : {}),
+        ...(sameLogin ? {} : { refreshToken: '' }),
         ...(expiresIn
           ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
           : {}),
@@ -333,6 +332,8 @@ export class IntegrationRepository {
             not: upsert.id,
           },
           rootInternalId: upsert.rootInternalId || internalId,
+          // "linkedin" and "linkedin-page" share logins, other platforms do not.
+          providerIdentifier: { startsWith: provider.split('-')[0] },
         },
         data: {
           token,
