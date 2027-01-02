@@ -1,18 +1,23 @@
+import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
 import {
+  AnalyticsData,
   AuthTokenDetails,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
-import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  BadBody,
+  SocialAbstract,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { tags } from '@gitroom/nestjs-libraries/integrations/social/hashnode.tags';
 import { jsonToGraphQLQuery } from 'json-to-graphql-query';
 import { HashnodeSettingsDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/hashnode.settings.dto';
 import dayjs from 'dayjs';
 import { Integration } from '@prisma/client';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
-import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
+import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
 
 export class HashnodeProvider extends SocialAbstract implements SocialProvider {
   override maxConcurrentJob = 3; // Hashnode has lenient publishing limits
@@ -27,10 +32,10 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
   dto = HashnodeSettingsDto;
 
   async generateAuthUrl() {
-    const state = makeId(6);
+    const state = makeSecureId(6);
     return {
       url: state,
-      codeVerifier: makeId(10),
+      codeVerifier: makeSecureId(10),
       state,
     };
   }
@@ -70,7 +75,7 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
           me: { name, id, profilePicture, username },
         },
       } = await (
-        await fetch('https://gql.hashnode.com', {
+        await fetch('https://gql-beta.hashnode.com', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -105,16 +110,33 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
     }
   }
 
+  @DashboardFunction()
   async tags() {
     return tags.map((tag) => ({ value: tag.objectID, label: tag.name }));
   }
 
-  @Tool({ description: 'Tags', dataSchema: [] })
+  @Tool({
+    description: 'Tags',
+    dataSchema: [],
+    mcp: {
+      title: 'List Tags',
+      description: 'List the Hashnode tags an article can have',
+    },
+  })
   tagsList() {
     return tags;
   }
 
-  @Tool({ description: 'Publications', dataSchema: [] })
+  @Tool({
+    description: 'Publications',
+    dataSchema: [],
+    mcp: {
+      title: 'List Publications',
+      name: 'publicationsList',
+      description:
+        'List the Hashnode publications of the user an article can be published to',
+    },
+  })
   async publications(accessToken: string) {
     const {
       data: {
@@ -123,7 +145,7 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
         },
       },
     } = await (
-      await fetch('https://gql.hashnode.com', {
+      await fetch('https://gql-beta.hashnode.com', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -175,17 +197,17 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
                   ? { originalArticleURL: settings.canonical }
                   : {}),
                 contentMarkdown: postDetails?.[0].message,
-                tags: settings.tags.map((tag: any) => ({ id: tag.value })),
+                tags: settings.tags.map((tag: any) => ({
+                  slug: tags.find((t) => t.objectID === tag.value)?.slug,
+                })),
                 ...(settings.subtitle ? { subtitle: settings.subtitle } : {}),
                 ...(settings.main_image
                   ? {
-                      coverImageOptions: {
-                        coverImageURL: `${
-                          settings?.main_image?.path?.indexOf('http') === -1
-                            ? `${process.env.NEXT_PUBLIC_BACKEND_URL}/${process.env.NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY}`
-                            : ``
-                        }${settings?.main_image?.path}`,
-                      },
+                      coverImage: `${
+                        settings?.main_image?.path?.indexOf('http') === -1
+                          ? `${process.env.NEXT_PUBLIC_BACKEND_URL}/${process.env.NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY}`
+                          : ``
+                      }${settings?.main_image?.path}`,
                     }
                   : {}),
               },
@@ -200,14 +222,8 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
       { pretty: true }
     );
 
-    const {
-      data: {
-        publishPost: {
-          post: { id: postId, url },
-        },
-      },
-    } = await (
-      await this.fetch('https://gql.hashnode.com', {
+    const { data, errors } = await (
+      await this.fetch('https://gql-beta.hashnode.com', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -219,6 +235,21 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
       })
     ).json();
 
+    if (errors?.length || !data?.publishPost?.post) {
+      throw new BadBody(
+        this.identifier,
+        JSON.stringify(errors || data || {}),
+        '{}',
+        errors?.[0]?.message || 'Hashnode could not publish the post'
+      );
+    }
+
+    const {
+      publishPost: {
+        post: { id: postId, url },
+      },
+    } = data;
+
     return [
       {
         id: postDetails?.[0].id,
@@ -227,6 +258,87 @@ export class HashnodeProvider extends SocialAbstract implements SocialProvider {
         releaseURL: url,
       },
     ];
+  }
+
+  async postAnalytics(
+    integrationId: string,
+    accessToken: string,
+    postId: string,
+    date: number
+  ): Promise<AnalyticsData[]> {
+    const today = dayjs().format('YYYY-MM-DD');
+
+    try {
+      const query = jsonToGraphQLQuery({
+        query: {
+          post: {
+            __args: { id: postId },
+            views: true,
+            reactionCount: true,
+            responseCount: true,
+            replyCount: true,
+          },
+        },
+      });
+
+      const { data } = await (
+        await fetch('https://gql-beta.hashnode.com', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `${accessToken}`,
+          },
+          body: JSON.stringify({ query }),
+        })
+      ).json();
+
+      const post = data?.post;
+      if (!post) {
+        return [];
+      }
+
+      const result: AnalyticsData[] = [];
+
+      if (post.views !== undefined && post.views !== null) {
+        result.push({
+          label: 'Views',
+          percentageChange: 0,
+          data: [{ total: String(post.views), date: today }],
+        });
+      }
+
+      if (post.reactionCount !== undefined) {
+        result.push({
+          label: 'Likes',
+          percentageChange: 0,
+          data: [{ total: String(post.reactionCount), date: today }],
+        });
+      }
+
+      if (post.responseCount !== undefined) {
+        result.push({
+          label: 'Comments',
+          percentageChange: 0,
+          data: [{ total: String(post.responseCount), date: today }],
+        });
+      }
+
+      if (post.replyCount !== undefined) {
+        result.push({
+          label: 'Replies',
+          percentageChange: 0,
+          data: [{ total: String(post.replyCount), date: today }],
+        });
+      }
+
+      return result;
+    } catch (err: any) {
+      console.error(
+        'Error fetching Hashnode post analytics:',
+        err?.cause?.code || err?.message || err
+      );
+      return [];
+    }
   }
 
   capabilities(): IntegrationCapabilities {

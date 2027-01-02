@@ -40,6 +40,8 @@ const AUTH_MARKERS = [
   'token has been revoked',
   'invalid_access_token',
   'invalid access token',
+  'invalid oauth access token',
+  'expected oauth 2 access token',
   'expired_access_token',
   'expired access token',
   'invalid_grant',
@@ -47,7 +49,6 @@ const AUTH_MARKERS = [
   'session has been invalidated',
   'refresh_token',
   '"type":"refresh_token"',
-  'oauthexception',
   're-authorize',
   'reauthorize',
   'login expired',
@@ -66,6 +67,56 @@ const CODE_PATTERNS: Array<{ re: RegExp; code: string }> = [
   { re: /\berror_code["']?\s*[:=]\s*190\b/, code: 'META_OAUTH_190' },
 ];
 
+// Meta labels nearly every Graph error OAuthException, including media and
+// validation failures. Only these codes concern the login or its permissions:
+// 102/104/190/2500 session or token, 10 and 200-299 missing permission.
+const META_AUTH_CODE = /^(?:10|102|104|190|2500|2\d{2})$/;
+const JSON_CODE = /["']code["']\s*:\s*["']?(\d+)/;
+// `code=190` or `(#190)`, but not `status_code=200` or a URL's `?code=200`.
+const TEXT_CODE = /(?:(?<![a-z_?&-])(?<!status )code\s*[:=]\s*|\(#)(\d+)/;
+
+/** Codes of every OAuthException in a Graph body, including stringified ones. */
+function graphErrorCodes(value: unknown): string[] {
+  if (typeof value === 'string') {
+    if (!/^\s*[{[]/.test(value)) {
+      return [];
+    }
+    try {
+      return graphErrorCodes(JSON.parse(value));
+    } catch {
+      return [];
+    }
+  }
+  if (!value || typeof value !== 'object') {
+    return [];
+  }
+  const { type, code } = value as Record<string, unknown>;
+  const own =
+    String(type).toLowerCase() === 'oauthexception' && code != null
+      ? [String(code)]
+      : [];
+  return own.concat(...Object.values(value).map(graphErrorCodes));
+}
+
+function isMetaAuthError(raw: string): boolean {
+  const codes = graphErrorCodes(raw);
+  if (codes.length) {
+    return codes.some((code) => META_AUTH_CODE.test(code));
+  }
+  // Plain text, or JSON that was prefixed or cut short. Splitting on braces
+  // keeps a sibling object's code from being read as the error's own.
+  return raw
+    .toLowerCase()
+    .replace(/\\/g, '')
+    .split(/[{}]/)
+    .some((part) => {
+      const code = (JSON_CODE.exec(part) || TEXT_CODE.exec(part))?.[1];
+      return (
+        part.includes('oauthexception') && !!code && META_AUTH_CODE.test(code)
+      );
+    });
+}
+
 const NON_OAUTH_PROVIDERS = new Set(['telegram']);
 
 const EXPIRING_SOON_DAYS = 7;
@@ -76,7 +127,14 @@ function flattenMessage(raw: string): string {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
       parts.push(JSON.stringify(parsed));
-      for (const key of ['cause', 'failure', 'message', 'error', 'detail', 'errors']) {
+      for (const key of [
+        'cause',
+        'failure',
+        'message',
+        'error',
+        'detail',
+        'errors',
+      ]) {
         const val = (parsed as Record<string, unknown>)[key];
         if (typeof val === 'string') {
           parts.push(val);
@@ -96,7 +154,7 @@ export function isPlatformOAuthMessage(message: string): boolean {
     return false;
   }
   const blob = flattenMessage(message);
-  if (AUTH_MARKERS.some((m) => blob.includes(m))) {
+  if (AUTH_MARKERS.some((m) => blob.includes(m)) || isMetaAuthError(message)) {
     return true;
   }
   return CODE_PATTERNS.some(({ re }) => re.test(message));
@@ -178,13 +236,11 @@ export function enrichHttpExceptionBody(
     typeof body === 'string'
       ? { msg: body, message: body }
       : body && typeof body === 'object'
-        ? { ...(body as Record<string, unknown>) }
-        : { msg: 'Error' };
+      ? { ...(body as Record<string, unknown>) }
+      : { msg: 'Error' };
 
   const message =
-    String(
-      base.message ?? base.msg ?? base.error ?? 'Error'
-    ) || 'Error';
+    String(base.message ?? base.msg ?? base.error ?? 'Error') || 'Error';
 
   const structured =
     (base.error_class && base.error_code
@@ -216,7 +272,11 @@ export function buildAuthHttpException(
   httpStatus: number,
   integrationId?: string
 ): HttpException {
-  const body = enrichHttpExceptionBody({ msg: message, message }, httpStatus, integrationId);
+  const body = enrichHttpExceptionBody(
+    { msg: message, message },
+    httpStatus,
+    integrationId
+  );
   return new HttpException(body, httpStatus);
 }
 
@@ -258,6 +318,13 @@ type IntegrationHealthInput = {
 
 const NON_EXPIRING_PAGE_TOKEN_PROVIDERS = new Set(['facebook', 'instagram']);
 
+export function isNonExpiringPageToken(
+  provider: string,
+  inBetweenSteps: boolean
+) {
+  return !inBetweenSteps && NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider);
+}
+
 export function buildIntegrationAuthHealth(
   integration: IntegrationHealthInput
 ): IntegrationAuthHealth {
@@ -266,10 +333,8 @@ export function buildIntegrationAuthHealth(
   const missingToken = !integration.token?.trim();
   const refreshFailed = !!integration.refreshNeeded;
   const midConnect = !!integration.inBetweenSteps;
-  const isNonExpiringPageToken =
-    NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider) && !midConnect;
   const tokenExpiresAt =
-    !isNonExpiringPageToken && integration.tokenExpiration
+    !isNonExpiringPageToken(provider, midConnect) && integration.tokenExpiration
       ? new Date(integration.tokenExpiration)
       : null;
   const updatedAt = integration.updatedAt

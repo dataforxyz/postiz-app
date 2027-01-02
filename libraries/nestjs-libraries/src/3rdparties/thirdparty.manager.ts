@@ -14,14 +14,15 @@ export class ThirdPartyManager {
   ) {}
 
   getAllThirdParties(): any[] {
-    return (Reflect.getMetadata('third:party', ThirdPartyAbstract) || []).map(
-      (p: any) => ({
+    return (Reflect.getMetadata('third:party', ThirdPartyAbstract) || [])
+      .filter((p: any) => !p.installUrl || p.installUrl())
+      .map((p: any) => ({
         identifier: p.identifier,
         title: p.title,
         description: p.description,
         fields: p.fields || [],
-      })
-    );
+        installUrl: p.installUrl?.(),
+      }));
   }
 
   getThirdPartyByName(
@@ -32,6 +33,20 @@ export class ThirdPartyManager {
     ).find((p: any) => p.identifier === identifier);
 
     return { ...thirdParty, instance: this._moduleRef.get(thirdParty.target) };
+  }
+
+  // POST /third-party/function runs a provider method by name with the
+  // decrypted API key as its first argument, so only the methods marked
+  // @DashboardFunction may be run that way
+  isDashboardCallable(instance: ThirdPartyAbstract, methodName: string) {
+    return (
+      typeof instance?.[methodName] === 'function' &&
+      !!Reflect.getMetadata(
+        'custom:dashboard_function',
+        instance.constructor.prototype,
+        methodName
+      )
+    );
   }
 
   deleteIntegration(org: string, id: string) {

@@ -1,7 +1,14 @@
 'use client';
 
-import React, { FC, useCallback, useEffect, useMemo, useState } from 'react';
-import useSWR from 'swr';
+import React, {
+  FC,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import useSWR, { useSWRConfig } from 'swr';
 import { useFetch } from '@gitroom/helpers/utils/custom.fetch';
 import { useVariables } from '@gitroom/react/helpers/variable.context';
 import { loadStripe, Stripe } from '@stripe/stripe-js';
@@ -23,11 +30,16 @@ import {
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { useUser } from '@gitroom/frontend/components/layout/user.context';
 import { useDubClickId } from '@gitroom/frontend/components/layout/dubAnalytics';
-import SafeImage from '@gitroom/react/helpers/safe.image';
+import { useXClickId } from '@gitroom/frontend/components/layout/x.pixel.component';
+import { useLinkedInClickId } from '@gitroom/frontend/components/layout/linkedin.pixel.component';
+import { useTrack } from '@gitroom/react/helpers/use.track';
+import { TrackEnum } from '@gitroom/nestjs-libraries/user/track.enum';
+import { PlatformIcon } from '@gitroom/frontend/components/ui/platform.icon.component';
 import { useModals } from '@gitroom/frontend/components/layout/new-modal';
-import useCookie from 'react-use-cookie';
+import { getCookie } from 'react-use-cookie';
 import { LogoutComponent } from '@gitroom/frontend/components/layout/logout.component';
 import { DeveloperIconComponent } from '@gitroom/frontend/components/developer/developer.icon.component';
+import { InvoicesComponent } from '@gitroom/frontend/components/layout/invoices.component';
 
 const ModeComponent = dynamic(
   () => import('@gitroom/frontend/components/layout/mode.component'),
@@ -47,20 +59,46 @@ const EmbeddedBilling = dynamic(
 );
 
 export const FirstBillingComponent = () => {
-  const { stripeClient } = useVariables();
+  const { stripeClient, facebookPixel, datafast } = useVariables();
   const user = useUser();
   const dub = useDubClickId();
   const [stripe, setStripe] = useState<null | Promise<Stripe>>(null);
+  const [stripeFailed, setStripeFailed] = useState(false);
   const [tier, setTier] = useState('STANDARD');
   const [period, setPeriod] = useState('MONTHLY');
   const fetch = useFetch();
+  const { mutate } = useSWRConfig();
   const modals = useModals();
   const t = useT();
-  const [datafast_visitor_id] = useCookie('datafast_visitor_id', '');
-  const [datafast_session_id] = useCookie('datafast_session_id', '');
+  const datafast_visitor_id = datafast
+    ? getCookie('datafast_visitor_id')
+    : undefined;
+  const datafast_session_id = datafast
+    ? getCookie('datafast_session_id')
+    : undefined;
+  const fbc = facebookPixel ? getCookie('_fbc') : undefined;
+  const fbp = facebookPixel ? getCookie('_fbp') : undefined;
+  const twclid = useXClickId();
+  const li_fat_id = useLinkedInClickId();
+  const track = useTrack();
+  // a declined card is submitted again, the checkout started once
+  const checkoutTracked = useRef(false);
+
+  const trackCheckout = useCallback(() => {
+    if (checkoutTracked.current) {
+      return;
+    }
+    checkoutTracked.current = true;
+    track(TrackEnum.InitiateCheckout, {
+      value: pricing[tier][period === 'MONTHLY' ? 'month_price' : 'year_price'],
+      currency: 'USD',
+    });
+  }, [track, tier, period]);
 
   useEffect(() => {
-    setStripe(loadStripe(stripeClient));
+    const stripePromise = loadStripe(stripeClient);
+    stripePromise.catch(() => setStripeFailed(true));
+    setStripe(stripePromise);
   }, []);
 
   const loadCheckout = useCallback(async () => {
@@ -74,6 +112,10 @@ export const FirstBillingComponent = () => {
             ? { datafast_visitor_id, datafast_session_id }
             : {}),
           ...(dub ? { dub } : {}),
+          ...(fbc ? { fbc } : {}),
+          ...(fbp ? { fbp } : {}),
+          ...(twclid ? { twclid } : {}),
+          ...(li_fat_id ? { li_fat_id } : {}),
         }),
       })
     ).json();
@@ -106,6 +148,12 @@ export const FirstBillingComponent = () => {
     }
   );
 
+  useEffect(() => {
+    if (data?.blocked) {
+      mutate('/user/self');
+    }
+  }, [data?.blocked, mutate]);
+
   const price = useMemo(
     () => Object.entries(pricing).filter(([key, value]) => key !== 'FREE'),
     []
@@ -128,15 +176,7 @@ export const FirstBillingComponent = () => {
 
         <div className="flex" onClick={showYouTube}>
           <div className="tablet:mb-[32px] cursor-pointer mt-[32px] flex gap-[10px] items-center underline hover:font-[700]">
-            <div>
-              <SafeImage
-                className="text-[12px]"
-                src="/icons/platforms/youtube.svg"
-                width={22.5}
-                height={16}
-                alt="YouTube"
-              />
-            </div>
+            <PlatformIcon identifier="youtube" size={20} />
             <div>See the power of Postiz (click here)</div>
           </div>
         </div>
@@ -183,6 +223,7 @@ export const FirstBillingComponent = () => {
         <div className="flex items-center">
           <div className="flex gap-[20px] text-textItemBlur">
             <OrganizationSelector />
+            <InvoicesComponent />
             <div className="hover:text-newTextColor">
               <ModeComponent />
             </div>
@@ -192,11 +233,14 @@ export const FirstBillingComponent = () => {
             <AttachToFeedbackIcon />
             <DeveloperIconComponent />
             {/*<NotificationComponent />*/}
-            <div className="hover:text-newTextColor">
-              {user?.tier.current === 'FREE' && (
-                <LogoutComponent isIcon={true} />
-              )}
-            </div>
+            {user?.tier.current === 'FREE' && (
+              <>
+                <div className="w-[1px] h-[20px] bg-blockSeparator" />
+                <div className="hover:text-newTextColor">
+                  <LogoutComponent isShort={true} />
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -205,12 +249,34 @@ export const FirstBillingComponent = () => {
           <div className="block tablet:hidden">
             <JoinOver />
           </div>
-          {!isLoading && data && stripe ? (
+          {data?.blocked ? (
+            <div className="mt-[24px] p-[24px] rounded-[20px] border-[1.5px] border-newColColor text-[16px] font-[500]">
+              {t(
+                'billing_other_account_subscribed',
+                'Another account with this email already has an active subscription. Please log off and sign in to that account to manage your subscription.'
+              )}
+            </div>
+          ) : stripeFailed ? (
+            <div className="mt-[24px] p-[24px] rounded-[20px] border-[1.5px] border-newColColor text-[16px] font-[500]">
+              {t(
+                'billing_stripe_load_failed',
+                'The payment form could not be loaded. Please disable ad blockers or privacy extensions for this page and reload.'
+              )}
+            </div>
+          ) : !isLoading && data && !data.client_secret ? (
+            <div className="mt-[24px] p-[24px] rounded-[20px] border-[1.5px] border-newColColor text-[16px] font-[500]">
+              {t(
+                'billing_checkout_failed',
+                'The payment form could not be loaded. Please refresh the page, or contact support if it keeps happening.'
+              )}
+            </div>
+          ) : !isLoading && data && stripe ? (
             <EmbeddedBilling
               stripe={stripe}
               secret={data.client_secret}
               showCoupon={period === 'MONTHLY'}
               autoApplyCoupon={data.auto_apply_coupon}
+              onSubmit={trackCheckout}
             />
           ) : (
             <LoadingComponent />
@@ -310,8 +376,9 @@ type FeatureItem = {
   prefix?: string | number;
 };
 
-export const BillingFeatures: FC<{ tier: string }> = ({ tier }) => {
+export const useBillingFeatures = (tier: string) => {
   const t = useT();
+  const { automations, clippingEnabled } = useVariables();
   const features = useMemo(() => {
     const currentPricing = pricing[tier];
     const channelsOr = currentPricing.channel;
@@ -367,8 +434,22 @@ export const BillingFeatures: FC<{ tier: string }> = ({ tier }) => {
         prefix: currentPricing?.generate_videos,
       });
     }
+    if (clippingEnabled && currentPricing?.clipping_minutes) {
+      list.push({
+        key: 'billing_clipping_minutes_per_month',
+        defaultValue: 'minutes of AI video clipping per month',
+        prefix: currentPricing?.clipping_minutes,
+      });
+    }
+    if (automations && currentPricing?.automation_runs) {
+      list.push({
+        key: 'billing_automation_runs_per_month',
+        defaultValue: 'comment automation runs per month',
+        prefix: currentPricing?.automation_runs.toLocaleString(),
+      });
+    }
     return list;
-  }, [tier]);
+  }, [tier, automations, clippingEnabled]);
 
   const renderFeature = (feature: FeatureItem) => {
     const translatedText = t(feature.key, feature.defaultValue);
@@ -380,6 +461,15 @@ export const BillingFeatures: FC<{ tier: string }> = ({ tier }) => {
     }
     return translatedText;
   };
+
+  return features.map((feature) => ({
+    key: feature.key,
+    label: renderFeature(feature),
+  }));
+};
+
+export const BillingFeatures: FC<{ tier: string }> = ({ tier }) => {
+  const features = useBillingFeatures(tier);
 
   return (
     <div className="grid grid-cols-2 mobile:grid-cols-1 gap-y-[8px] gap-x-[32px]">
@@ -399,7 +489,7 @@ export const BillingFeatures: FC<{ tier: string }> = ({ tier }) => {
               />
             </svg>
           </div>
-          <div>{renderFeature(feature)}</div>
+          <div>{feature.label}</div>
         </div>
       ))}
     </div>

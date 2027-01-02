@@ -100,11 +100,35 @@ describe('AdminController', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    orgService.getOrgById.mockResolvedValue({ id: 'org-1' });
     controller = new AdminController(
       orgService as any,
       apiTokenService as any,
       integrationManager
     );
+  });
+
+  it('does not grant credentials or memberships in a deleted organization', async () => {
+    orgService.getOrgById.mockResolvedValue({
+      id: 'org-1',
+      deletedAt: new Date(),
+    });
+    await expect(
+      controller.mintApiToken('org-1', { name: 'token' })
+    ).rejects.toThrow(NotFoundException);
+    await expect(
+      controller.addUserToOrg('org-1', { email: 'member@example.test' })
+    ).rejects.toThrow(NotFoundException);
+    await expect(
+      controller.updateUser('user-1', { role: 'ADMIN', orgId: 'org-1' })
+    ).rejects.toThrow(NotFoundException);
+    await expect(controller.listOrgUsers('org-1')).rejects.toThrow(
+      NotFoundException
+    );
+    expect(apiTokenService.createToken).not.toHaveBeenCalled();
+    expect(orgService.adminAddUserToOrg).not.toHaveBeenCalled();
+    expect(orgService.adminUpdateUser).not.toHaveBeenCalled();
+    expect(orgService.adminListOrgUsers).not.toHaveBeenCalled();
   });
 
   // ── createOrg ────────────────────────────────────────────────────────

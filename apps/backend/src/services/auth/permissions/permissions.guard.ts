@@ -8,7 +8,8 @@ import {
   AbilityPolicy,
   CHECK_POLICIES_KEY,
 } from '@gitroom/backend/services/auth/permissions/permissions.ability';
-import { Organization } from '@prisma/client';
+import { Organization, Role } from '@prisma/client';
+import { getAllowedIntegrationIds } from '../token-scopes';
 import { Request } from 'express';
 import { SubscriptionException } from './permission.exception.class';
 
@@ -22,8 +23,9 @@ export class PoliciesGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request: Request = context.switchToHttp().getRequest();
     if (
-      request.path.indexOf('/auth') > -1 ||
-      request.path.indexOf('/auth') > -1 ||
+      // the sign-in routes by their first segment: a route parameter (a
+      // thread id like "auth-x") must not skip the policies of its route
+      request.path.startsWith('/auth/') ||
       request.path.indexOf('/integrations/social-connect') > -1 ||
       request.path.indexOf('/integrations/provider') > -1
     ) {
@@ -31,23 +33,39 @@ export class PoliciesGuard implements CanActivate {
     }
 
     const policyHandlers =
-      this._reflector.getAllAndOverride<AbilityPolicy[]>(
-        CHECK_POLICIES_KEY,
-        [context.getHandler(), context.getClass()]
-      ) || [];
+      this._reflector.getAllAndOverride<AbilityPolicy[]>(CHECK_POLICIES_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]) || [];
 
     if (!policyHandlers || !policyHandlers.length) {
       return true;
     }
 
-    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-    // @ts-expect-error
-    const { org }: { org: Organization } = request;
+    const { org } = request as Request & {
+      org: Organization & { users: { role: Role }[] };
+    };
 
-    const refreshChannelId = typeof request.query?.refresh === 'string' ? request.query.refresh : undefined;
+    // Only the two reconnect routes accept a refresh query. Public callers
+    // pass a Postiz row id, while the dashboard passes the provider account id.
+    const refresh =
+      typeof request.query?.refresh === 'string'
+        ? request.query.refresh
+        : undefined;
+    const refreshChannel =
+      refresh && request.path.startsWith('/public/v1/social/')
+        ? { id: refresh, allowedIds: getAllowedIntegrationIds(request) }
+        : request.path.startsWith('/integrations/social/')
+        ? refresh
+        : undefined;
 
-    // @ts-ignore
-    const ability = await this._authorizationService.check(org.id, org.createdAt, org.users[0].role, policyHandlers, refreshChannelId);
+    const ability = await this._authorizationService.check(
+      org.id,
+      org.createdAt,
+      org.users[0].role,
+      policyHandlers,
+      refreshChannel
+    );
 
     const item = policyHandlers.find(
       (handler) => !this.execPolicyHandler(handler, ability)

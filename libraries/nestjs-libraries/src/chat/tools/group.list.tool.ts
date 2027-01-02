@@ -32,11 +32,8 @@ export class GroupListTool implements AgentToolInterface {
           })
         ),
       }),
-      execute: async (inputData, context) => {
-        checkAuth(inputData, context);
-        const organizationId = JSON.parse(
-          (context?.requestContext as any)?.get('organization') as string
-        ).id;
+      execute: async (_inputData, context) => {
+        const organizationId = checkAuth(context, 'read', 'organization').id;
 
         return {
           output: (await this._integrationService.customers(organizationId)).map(

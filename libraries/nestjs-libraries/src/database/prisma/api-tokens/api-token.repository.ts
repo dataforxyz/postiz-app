@@ -3,9 +3,7 @@ import { PrismaRepository } from '@gitroom/nestjs-libraries/database/prisma/pris
 
 @Injectable()
 export class ApiTokenRepository {
-  constructor(
-    private _apiToken: PrismaRepository<'apiToken'>
-  ) {}
+  constructor(private _apiToken: PrismaRepository<'apiToken'>) {}
 
   createToken(data: {
     name: string;
@@ -19,7 +17,9 @@ export class ApiTokenRepository {
         name: data.name,
         tokenHash: data.tokenHash,
         permissions: data.permissions,
-        organizationId: data.organizationId,
+        organization: {
+          connect: { id: data.organizationId, deletedAt: null },
+        },
         ...(data.integrationIds?.length
           ? {
               scopes: {
@@ -40,6 +40,7 @@ export class ApiTokenRepository {
     return this._apiToken.model.apiToken.findMany({
       where: {
         organizationId,
+        organization: { deletedAt: null },
       },
       include: {
         scopes: {
@@ -66,6 +67,7 @@ export class ApiTokenRepository {
       where: {
         tokenHash,
         revokedAt: null,
+        organization: { deletedAt: null },
       },
       include: {
         scopes: true,
@@ -102,6 +104,8 @@ export class ApiTokenRepository {
       where: {
         id,
         organizationId,
+        organization: { deletedAt: null },
+        revokedAt: null,
       },
       include: {
         scopes: true,
@@ -110,7 +114,7 @@ export class ApiTokenRepository {
   }
 
   async replaceToken(
-    _organizationId: string,
+    organizationId: string,
     id: string,
     data: {
       tokenHash: string;
@@ -119,10 +123,12 @@ export class ApiTokenRepository {
     return this._apiToken.model.apiToken.update({
       where: {
         id,
+        organizationId,
+        organization: { deletedAt: null },
+        revokedAt: null,
       },
       data: {
         tokenHash: data.tokenHash,
-        revokedAt: null,
         lastUsedAt: null,
       },
       include: {

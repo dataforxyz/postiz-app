@@ -1,18 +1,23 @@
+import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
 import {
   AuthTokenDetails,
   PostDetails,
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
-import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
+import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import dayjs from 'dayjs';
-import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  BadBody,
+  SocialAbstract,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 //@ts-ignore
 import mime from 'mime';
 import TelegramBot from 'node-telegram-bot-api';
 import { Integration } from '@prisma/client';
 import striptags from 'striptags';
-import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
+import { toDataURL } from 'qrcode';
 
 const telegramBot = new TelegramBot(process.env.TELEGRAM_TOKEN!);
 // Added to support local storage posting
@@ -44,10 +49,11 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
   }
 
   async generateAuthUrl() {
-    const state = makeId(17);
+    const state = makeSecureId(17);
+    const word = makeSecureId(10);
     return {
-      url: state,
-      codeVerifier: makeId(10),
+      url: `${word}||${state}`,
+      codeVerifier: word,
       state,
     };
   }
@@ -57,7 +63,14 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
     codeVerifier: string;
     refresh?: string;
   }) {
-    const chat = await telegramBot.getChat(params.code);
+    const pairKey = `telegramPair:${params.codeVerifier}`;
+    const pairedChatId = await ioRedis.get(pairKey);
+    if (!pairedChatId) {
+      return 'No chat found';
+    }
+    await ioRedis.del(pairKey);
+
+    const chat = await telegramBot.getChat(pairedChatId);
 
     console.log(JSON.stringify(chat));
     if (!chat?.id) {
@@ -80,6 +93,17 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
     };
   }
 
+  async getBotLinks() {
+    const { username } = await telegramBot.getMe();
+    const channel = `https://t.me/${username}?startchannel&admin=post_messages+delete_messages`;
+    const group = `https://t.me/${username}?startgroup&admin=delete_messages`;
+    return {
+      username,
+      channel: { url: channel, qrCode: await toDataURL(channel) },
+      group: { url: group, qrCode: await toDataURL(group) },
+    };
+  }
+
   async getBotId(query: { id?: number; word: string }) {
     // Added allowed_updates Ensure only necessary updates are fetched
     const res = await telegramBot.getUpdates({
@@ -87,25 +111,63 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
       allowed_updates: ['message', 'channel_post'],
     });
     //message.text is for groups, channel_post.text is for channels
-    const match = res.find(
-      (p) =>
-        (p?.message?.text === `/connect ${query.word}` &&
-          p?.message?.chat?.id) ||
-        (p?.channel_post?.text === `/connect ${query.word}` &&
-          p?.channel_post?.chat?.id)
-    );
-    // get correct chatId based on the channel type
-    const chatId = match?.message?.chat?.id || match?.channel_post?.chat?.id;
+    for (const p of res) {
+      const post = p?.message || p?.channel_post;
+      const [, word] = post?.text?.match(/^\/connect(?:@\w+)? (\w+)$/) || [];
+      if (!word || !post?.chat?.id) {
+        continue;
+      }
+      // every dialog reads the same updates, keep the pairing for the dialog that owns the word
+      await ioRedis.set(
+        `telegramPairMessage:${word}:${post.chat.id}`,
+        String(post.message_id),
+        'EX',
+        3600
+      );
+      // the first chat that posted the word keeps it
+      await ioRedis.set(
+        `telegramPair:${word}`,
+        String(post.chat.id),
+        'EX',
+        3600,
+        'NX'
+      );
+    }
+    const pairedChatId = await ioRedis.get(`telegramPair:${query.word}`);
+    if (!pairedChatId && res.length) {
+      console.log(
+        `Telegram connect: no match for ${query.word} in ${
+          res.length
+        } updates: ${JSON.stringify(
+          res.map((p) => {
+            const post = p?.message || p?.channel_post;
+            return {
+              update: p?.update_id,
+              type: p?.message ? 'message' : 'channel_post',
+              chat: post?.chat?.id,
+              username: post?.chat?.username,
+              ...(post?.text?.startsWith('/connect')
+                ? { text: post.text }
+                : {}),
+            };
+          })
+        )}`
+      );
+    }
+    const chatId = pairedChatId ? Number(pairedChatId) : undefined;
+    const messageKey = `telegramPairMessage:${query.word}:${chatId}`;
+    // get the messageId of the message that triggered the connection
+    const connectMessageId = chatId
+      ? Number(await ioRedis.get(messageKey))
+      : undefined;
 
     // prevents the code from running while chatId is still undefined to avoid the error 'ETELEGRAM: 400 Bad Request: chat_id is empty'. the code would still work eventually but console spam is not pretty
-    if (chatId) {
+    if (chatId && connectMessageId) {
+      await ioRedis.del(messageKey);
       //get the numberic ID of the bot
       const botId = (await telegramBot.getMe()).id;
       // check if the bot is an admin in the chat
       const isAdmin = await this.botIsAdmin(chatId, botId);
-      // get the messageId of the message that triggered the connection
-      const connectMessageId =
-        match?.message?.message_id || match?.channel_post?.message_id;
 
       if (!isAdmin) {
         // alternatively you can replace this with a console.log if you do not want to inform the user of the bot's admin status
@@ -145,6 +207,11 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
       if (mediaStorage === 'local' && mediaUrl.startsWith(frontendURL)) {
         mediaUrl = mediaUrl.replace(frontendURL, '');
       }
+      // node-telegram-bot-api uploads any existing local path it is given, so
+      // everything that isn't a url has to be a file of the upload directory
+      if (mediaUrl.indexOf('http') !== 0) {
+        mediaUrl = this.localMediaPath(mediaUrl, 'telegram-error');
+      }
       //get mime type to pass contentType to telegram api.
       //some photos and videos might not pass telegram api restrictions, so they are sent as documents instead of returning errors
       const mimeType = mime.getType(mediaUrl); // Detect MIME type
@@ -174,14 +241,48 @@ export class TelegramProvider extends SocialAbstract implements SocialProvider {
     message: PostDetails,
     replyToMessageId?: number
   ): Promise<number | null> {
+    try {
+      return await this.sendMessageInternal(
+        accessToken,
+        message,
+        replyToMessageId
+      );
+    } catch (error: any) {
+      // A Telegram 400 is a permanent rejection of this request (caption too
+      // long, media Telegram could not download, ...): retrying it can never
+      // succeed, so surface it to the user instead.
+      const body = error?.response?.body;
+      if (error?.code === 'ETELEGRAM' && body?.error_code === 400) {
+        const description = (body.description || '').replace(
+          'Bad Request: ',
+          ''
+        );
+        throw new BadBody(
+          'telegram-error',
+          JSON.stringify(body),
+          Buffer.from(JSON.stringify(body)),
+          description === 'failed to get HTTP URL content'
+            ? 'Telegram could not download your media file, please check the file and try again'
+            : `Telegram rejected the post: ${description}`
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async sendMessageInternal(
+    accessToken: string,
+    message: PostDetails,
+    replyToMessageId?: number
+  ): Promise<number | null> {
     let messageId: number | null = null;
     const mediaFiles = message.media || [];
-    const text = striptags(message.message || '', ['u', 'strong', 'p'])
+    const text = striptags(message.message || '', ['u', 'strong', 'p', 'br'])
       .replace(/<strong>/g, '<b>')
       .replace(/<\/strong>/g, '</b>')
-      .replace(/<p>(.*?)<\/p>/g, '$1\n');
+      .replace(/<p>(.*?)<\/p>/g, '$1\n')
+      .replace(/<br[^>]*>/gi, '\n');
 
-    console.log(text);
     const processedMedia = this.processMedia(mediaFiles);
 
     // if there's no media, bot sends a text message only
