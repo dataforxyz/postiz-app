@@ -197,4 +197,22 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
       });
     }
   );
+
+  it.each([new ThreadsProvider(), new InstagramStandaloneProvider()])(
+    '$identifier: keeps the new token when loading the profile fails',
+    async (provider) => {
+      jest
+        .spyOn(global, 'fetch')
+        .mockImplementation(async () => new Response('Bad', { status: 400 }))
+        .mockResolvedValueOnce(Response.json({ access_token: 'token-B' }));
+
+      const err = await failure(provider);
+      expect(err).toBeInstanceOf(RefreshedWithoutProfile);
+      // These platforms refresh with the access token itself.
+      expect(err.tokens).toMatchObject({
+        accessToken: 'token-B',
+        refreshToken: 'token-B',
+      });
+    }
+  );
 });

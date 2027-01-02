@@ -7,7 +7,10 @@ import {
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { timer } from '@gitroom/helpers/utils/timer';
-import { throwThreadsRefreshError } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
+import {
+  RefreshedWithoutProfile,
+  throwThreadsRefreshError,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { SocialAbstract } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { capitalize, chunk } from 'lodash';
@@ -86,19 +89,32 @@ export class ThreadsProvider extends SocialAbstract implements SocialProvider {
       ).catch(throwThreadsRefreshError)
     ).json();
 
-    const { id, name, username, picture } = await this.fetchUserInfo(
-      access_token
-    );
-
-    return {
-      id,
-      name,
+    const tokens = {
       accessToken: access_token,
       refreshToken: access_token,
       expiresIn: dayjs().add(58, 'days').unix() - dayjs().unix(),
-      picture: picture || '',
-      username: '',
     };
+
+    try {
+      const { id, name, picture } = await this.fetchUserInfo(access_token);
+
+      return {
+        ...tokens,
+        id,
+        name,
+        picture: picture || '',
+        username: '',
+      };
+    } catch (err) {
+      // The new access token is also the one used for the next refresh.
+      throw new RefreshedWithoutProfile({
+        ...tokens,
+        id: '',
+        name: '',
+        picture: '',
+        username: '',
+      });
+    }
   }
 
   async generateAuthUrl() {
