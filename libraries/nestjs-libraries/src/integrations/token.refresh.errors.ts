@@ -53,9 +53,7 @@ export function tokenRefreshError(status: number, body: any): Error {
  */
 export function isTemporaryAnswer(err: any): boolean {
   return (
-    err?.httpStatus === 429 ||
-    err?.httpStatus >= 500 ||
-    !!parseMetaGraphError(err?.details?.[0]?.json ?? '')?.is_transient
+    err?.httpStatus === 429 || err?.httpStatus >= 500 || !!err?.isTransient
   );
 }
 

@@ -536,15 +536,11 @@ describe('PostsService', () => {
         supportsTokenRefresh: false,
         postAnalytics,
       });
-      const json = JSON.stringify({ error: { code: 190, is_transient: true } });
-      for (const err of [
-        new RefreshToken('facebook', json, ''),
-        Object.assign(new RefreshToken('facebook', '{}', ''), {
-          httpStatus: 503,
-        }),
-      ]) {
+      for (const answer of [{ isTransient: true }, { httpStatus: 503 }]) {
         mockPost();
-        postAnalytics.mockRejectedValueOnce(err);
+        postAnalytics.mockRejectedValueOnce(
+          Object.assign(new RefreshToken('facebook', '{}', ''), answer)
+        );
         await expect(report()).resolves.toEqual(empty('unavailable'));
       }
       expect(integrationService.disconnectChannel).not.toHaveBeenCalled();

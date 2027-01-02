@@ -5,6 +5,7 @@ import { readOrFetch } from '@gitroom/helpers/utils/read.or.fetch';
 import { getSsrfSafeDispatcher } from '@gitroom/nestjs-libraries/dtos/webhooks/ssrf.safe.dispatcher';
 import sharp from 'sharp';
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
+import { parseMetaGraphError } from '@gitroom/nestjs-libraries/integrations/social/meta-graph';
 import type { PostAnalyticsStatus } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 
 export type ValidityMedia = {
@@ -62,10 +63,18 @@ export class BadBody extends ApplicationFailure {
   }
 }
 
-// Not enumerable, so it stays out of the serialized errors that handleErrors
+// What the platform's answer said, read before the body is truncated above. Not
+// enumerable, so it stays out of the serialized errors that handleErrors
 // searches for known messages.
-const withHttpStatus = <T extends Error>(err: T, value: number): T =>
-  Object.defineProperty(err, 'httpStatus', { value });
+const withAnswer = <T extends Error>(
+  err: T,
+  httpStatus: number,
+  json: string
+): T =>
+  Object.defineProperties(err, {
+    httpStatus: { value: httpStatus },
+    isTransient: { value: !!parseMetaGraphError(json)?.is_transient },
+  });
 
 export class NotEnoughScopes {
   constructor(
@@ -235,9 +244,10 @@ export abstract class SocialAbstract {
     if (totalRetries > 2) {
       // Include the platform's actual response body so the failure is
       // diagnosable, instead of an empty '{}'.
-      throw withHttpStatus(
+      throw withAnswer(
         new BadBody(identifier, json, options.body || '{}', message),
-        request.status
+        request.status,
+        json
       );
     }
 
@@ -277,20 +287,22 @@ export abstract class SocialAbstract {
         (handleError?.type === 'refresh-token' || !handleError)) ||
       handleError?.type === 'refresh-token'
     ) {
-      throw withHttpStatus(
+      throw withAnswer(
         new RefreshToken(identifier, json, options.body!, handleError?.value),
-        request.status
+        request.status,
+        json
       );
     }
 
-    throw withHttpStatus(
+    throw withAnswer(
       new BadBody(
         identifier,
         json,
         options.body!,
         handleError?.value || 'Unknown Error'
       ),
-      request.status
+      request.status,
+      json
     );
   }
 

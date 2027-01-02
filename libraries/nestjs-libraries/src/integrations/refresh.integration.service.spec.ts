@@ -844,14 +844,24 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         ]);
       });
 
-      it.each([
-        [503, {}, 0],
-        [429, {}, 0],
-        [400, { is_transient: true }, 0],
-        [400, {}, 1],
-      ])(
-        'Facebook: code 190 with status %s and %j disconnects %s times',
-        async (status, extra, disconnects) => {
+      it.each(
+        [new FacebookProvider(), new InstagramProvider()].flatMap((provider) =>
+          [
+            { status: 503, extra: {}, disconnects: 0 },
+            { status: 429, extra: {}, disconnects: 0 },
+            { status: 400, extra: { is_transient: true }, disconnects: 0 },
+            // Longer than what the error keeps of the answer.
+            {
+              status: 400,
+              extra: { message: 'x'.repeat(5000), is_transient: true },
+              disconnects: 0,
+            },
+            { status: 400, extra: {}, disconnects: 1 },
+          ].map((answer) => ({ provider, ...answer }))
+        )
+      )(
+        '$provider.identifier: code 190 with status $status disconnects $disconnects times (case %#)',
+        async ({ provider, status, extra, disconnects }) => {
           jest.useFakeTimers();
           try {
             jest
@@ -859,9 +869,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
               .mockImplementation(async () =>
                 Response.json({ error: { code: 190, ...extra } }, { status })
               );
-            integrationManager.getSocialIntegration.mockReturnValue(
-              new FacebookProvider()
-            );
+            integrationManager.getSocialIntegration.mockReturnValue(provider);
             const result = read();
             await jest.advanceTimersByTimeAsync(60_000);
             await expect(result).resolves.toEqual([]);
