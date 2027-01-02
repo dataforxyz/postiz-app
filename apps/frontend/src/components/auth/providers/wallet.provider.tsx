@@ -148,7 +148,9 @@ const InnerWallet = () => {
           publicKey: wallet?.publicKey?.toString(),
         })
       ).toString('base64');
-      window.location.href = `/auth?provider=WALLET&code=${info}`;
+      window.location.href = `/auth?provider=WALLET&code=${encodeURIComponent(
+        info
+      )}&state=${challenge}`;
     } catch (err) {
       walletModal.setVisible(false);
       wallet.select(null);
@@ -166,7 +168,9 @@ const InnerWallet = () => {
         })
         .catch(() => {
           wallet.select(null);
-          wallet.disconnect();
+          wallet.disconnect().catch(() => {
+            /** empty */
+          });
         });
     }
     if (buttonState === 'connected') {

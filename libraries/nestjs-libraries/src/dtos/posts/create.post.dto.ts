@@ -68,6 +68,16 @@ export class Post {
   @IsString()
   group: string;
 
+  // a channel that keeps a date of its own, the others use the post date
+  @IsOptional()
+  @IsDateString()
+  date?: string;
+
+  // the automation that answers the comments of this post, empty removes it
+  @IsOptional()
+  @IsString()
+  automationId?: string;
+
   @ValidateIf((o) => o.type !== 'draft')
   @ValidateNested()
   @Type(() => EmptySettings, {
@@ -107,12 +117,20 @@ export class CreatePostDto {
   @IsNumber()
   inter?: number;
 
+  // no longer needed to publish an already-PUBLISHED post again, accepted and ignored
+  @IsOptional()
+  @IsBoolean()
+  republish?: boolean;
+
   @IsDefined()
   @IsDateString()
   date: string;
 
+  // with no @Type the implicit conversion makes an Array out of an object,
+  // Object and not Tags as the editor sends a new tag the way it was stored
   @IsArray()
   @IsDefined()
+  @Type(() => Object)
   @ValidateNested({ each: true })
   tags: Tags[];
 

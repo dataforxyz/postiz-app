@@ -1,19 +1,29 @@
 'use client';
 
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { useFetch } from '@gitroom/helpers/utils/custom.fetch';
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 export const GoogleProvider = () => {
   const fetch = useFetch();
   const t = useT();
+  const loading = useRef(false);
   const gotoLogin = useCallback(async () => {
-    const link = await (await fetch('/auth/oauth/GOOGLE')).text();
-    window.location.href = link;
+    // a double click would start two sign-ins and fail the first
+    if (loading.current) {
+      return;
+    }
+    loading.current = true;
+    try {
+      const link = await (await fetch('/auth/oauth/GOOGLE')).text();
+      window.location.href = link;
+    } finally {
+      loading.current = false;
+    }
   }, []);
   return (
     <div
       onClick={gotoLogin}
-      className={`cursor-pointer flex-1 bg-white h-[52px] rounded-[10px] flex justify-center items-center text-[#0E0E0E] gap-[10px]`}
+      className={`cursor-pointer flex-1 bg-white h-[52px] rounded-[10px] flex justify-center items-center text-[#0E0E0E] gap-[5px]`}
     >
       <div>
         <svg

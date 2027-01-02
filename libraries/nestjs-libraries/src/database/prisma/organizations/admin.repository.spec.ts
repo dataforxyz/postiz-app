@@ -14,7 +14,9 @@ describe('OrganizationRepository admin helpers', () => {
     delete: jest.fn(),
     update: jest.fn(),
   };
+  const oAuthAuthorization = { updateMany: jest.fn() };
   const userOrg = {
+    delete: jest.fn(),
     findFirst: jest.fn(),
     create: jest.fn(),
   };
@@ -27,7 +29,8 @@ describe('OrganizationRepository admin helpers', () => {
     new OrganizationRepository(
       { model: { organization } } as any,
       { model: { userOrganization: userOrg } } as any,
-      { model: { user } } as any
+      { model: { user } } as any,
+      { model: { oAuthAuthorization } } as any
     );
 
   beforeEach(() => {
@@ -47,9 +50,7 @@ describe('OrganizationRepository admin helpers', () => {
       await mkRepo().adminCreateOrgAndOwner('Acme', 'owner@acme.test');
 
       const args = organization.create.mock.calls[0][0];
-      expect(args.data.users.create.user.create.email).toBe(
-        'owner@acme.test'
-      );
+      expect(args.data.users.create.user.create.email).toBe('owner@acme.test');
       // Must NOT contain the '+saas' marker that createMaxUser uses
       expect(args.data.users.create.user.create.email).not.toContain('+');
     });
@@ -95,10 +96,11 @@ describe('OrganizationRepository admin helpers', () => {
   // ── adminListOrgs ──────────────────────────────────────────────────
 
   describe('adminListOrgs', () => {
-    it('orders by createdAt desc and selects counts', async () => {
+    it('lists only active organizations by createdAt desc and selects counts', async () => {
       organization.findMany.mockResolvedValue([]);
       await mkRepo().adminListOrgs();
       const args = organization.findMany.mock.calls[0][0];
+      expect(args.where).toEqual({ deletedAt: null });
       expect(args.orderBy).toEqual({ createdAt: 'desc' });
       expect(args.select._count.select.users).toBe(true);
       expect(args.select._count.select.Integration).toBe(true);
@@ -129,10 +131,12 @@ describe('OrganizationRepository admin helpers', () => {
         createdAt: now,
       });
 
-      const result = await mkRepo().adminUpdateOrg('org-1', { name: 'Renamed' });
+      const result = await mkRepo().adminUpdateOrg('org-1', {
+        name: 'Renamed',
+      });
 
       expect(organization.update).toHaveBeenCalledWith({
-        where: { id: 'org-1' },
+        where: { id: 'org-1', deletedAt: null },
         data: { name: 'Renamed' },
         select: {
           id: true,
@@ -161,7 +165,7 @@ describe('OrganizationRepository admin helpers', () => {
 
       const args = organization.update.mock.calls[0][0];
       expect(args.data).toEqual({ description: 'Our tenant' });
-      expect(args.where).toEqual({ id: 'org-2' });
+      expect(args.where).toEqual({ id: 'org-2', deletedAt: null });
     });
   });
 
@@ -169,9 +173,10 @@ describe('OrganizationRepository admin helpers', () => {
 
   describe('adminFindOrCreateUser', () => {
     it('returns existing LOCAL user without creating', async () => {
-      user.findFirst.mockResolvedValue({ id: 'u-1', email: 'x@x.test' });
+      user.findFirst.mockResolvedValue({ id: 'u-1' });
       const result = await mkRepo().adminFindOrCreateUser('x@x.test');
-      expect(result).toEqual({ id: 'u-1', email: 'x@x.test' });
+      expect(result).toEqual({ id: 'u-1' });
+      expect(user.findFirst.mock.calls[0][0].select).toEqual({ id: true });
       expect(user.create).not.toHaveBeenCalled();
     });
 
@@ -201,19 +206,23 @@ describe('OrganizationRepository admin helpers', () => {
         organizationId: 'org-1',
         userId: 'u-1',
       });
-      const result = await mkRepo().adminAddUserToOrg(
-        'org-1',
-        'u-1',
-        'USER'
-      );
+      const result = await mkRepo().adminAddUserToOrg('org-1', 'u-1', 'USER');
       expect(result.id).toBe('mem-existing');
       expect(userOrg.create).not.toHaveBeenCalled();
+      expect(oAuthAuthorization.updateMany).not.toHaveBeenCalled();
     });
 
     it('creates new membership with requested role', async () => {
       userOrg.findFirst.mockResolvedValue(null);
       userOrg.create.mockResolvedValue({ id: 'mem-new' });
       await mkRepo().adminAddUserToOrg('org-1', 'u-1', 'ADMIN');
+      expect(oAuthAuthorization.updateMany).toHaveBeenCalledWith({
+        where: { organizationId: 'org-1', userId: 'u-1', revokedAt: null },
+        data: { revokedAt: expect.any(Date) },
+      });
+      expect(
+        oAuthAuthorization.updateMany.mock.invocationCallOrder[0]
+      ).toBeLessThan(userOrg.create.mock.invocationCallOrder[0]);
       const args = userOrg.create.mock.calls[0][0];
       expect(args.data).toMatchObject({
         organizationId: 'org-1',
@@ -221,6 +230,22 @@ describe('OrganizationRepository admin helpers', () => {
         role: 'ADMIN',
         disabled: false,
       });
+    });
+  });
+
+  it('revokes OAuth grants before removing an admin-managed membership', async () => {
+    await mkRepo().adminRemoveUserFromOrg('org-1', 'u-1');
+    expect(oAuthAuthorization.updateMany).toHaveBeenCalledWith({
+      where: { organizationId: 'org-1', userId: 'u-1', revokedAt: null },
+      data: { revokedAt: expect.any(Date) },
+    });
+    expect(
+      oAuthAuthorization.updateMany.mock.invocationCallOrder[0]
+    ).toBeLessThan(userOrg.delete.mock.invocationCallOrder[0]);
+    expect(userOrg.delete).toHaveBeenCalledWith({
+      where: {
+        userId_organizationId: { organizationId: 'org-1', userId: 'u-1' },
+      },
     });
   });
 });

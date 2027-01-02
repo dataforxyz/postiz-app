@@ -36,6 +36,7 @@ jobs:
         id: meta
         run: |
           image_name="${IMAGE_NAME:-postiz-app}"
+          image_name="${image_name,,}"
           echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${image_name}" >> "$GITHUB_OUTPUT"
 
       - name: Resolve promotion target

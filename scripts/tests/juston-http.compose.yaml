@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postiz_contract
+      POSTGRES_PASSWORD: postiz_contract
+      POSTGRES_DB: postiz_contract
+    ports:
+      - '127.0.0.1::5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postiz_contract -d postiz_contract']
+      interval: 1s
+      timeout: 3s
+      retries: 40
+  redis:
+    image: redis:7.2-alpine
+    ports:
+      - '127.0.0.1::6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 1s
+      timeout: 3s
+      retries: 40

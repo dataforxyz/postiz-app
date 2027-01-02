@@ -3,6 +3,7 @@ import { useLaunchStore } from '@gitroom/frontend/components/new-launch/store';
 import { useMediaDirectory } from '@gitroom/react/helpers/use.media.directory';
 import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validation';
 import { textSlicer } from '@gitroom/helpers/utils/count.length';
+import { escape } from 'lodash';
 import { FC } from 'react';
 import { VideoOrImage } from '@gitroom/react/helpers/video.or.image';
 import { SliderComponent } from '@gitroom/frontend/components/third-parties/slider.component';
@@ -33,17 +34,24 @@ export const InstagramPreview: FC<{
     );
 
     const finalValue =
-      `<strong class="text-[15px] font-[600]">${integration?.name} </strong>` +
-      newContent
-        .slice(start, end)
-        .replace(/\[\[\[([.\s\S]*?)]]]/, (match, match1) => {
+      `<strong class="text-[15px] font-[600]">${escape(
+        integration?.name
+      )} </strong>` +
+      `<span dir="auto">` +
+      escape(newContent.slice(start, end)).replace(
+        /\[\[\[([.\s\S]*?)]]]/,
+        (match, match1) => {
           return `<span class="font-bold font-[arial]" style="color: #ae8afc">${match1}</span>`;
-        }) +
+        }
+      ) +
       `<mark class="bg-red-500" data-tooltip-id="tooltip" data-tooltip-content="This text will be cropped">` +
-      newContent.slice(end).replace(/\[\[\[([.\s\S]*?)]]]/, (match, match1) => {
-        return `<span class="font-bold font-[arial]" style="color: #ae8afc">${match1}</span>`;
-      }) +
-      `</mark>`;
+      escape(newContent.slice(end)).replace(
+        /\[\[\[([.\s\S]*?)]]]/,
+        (match, match1) => {
+          return `<span class="font-bold font-[arial]" style="color: #ae8afc">${match1}</span>`;
+        }
+      ) +
+      `</mark></span>`;
 
     return { text: finalValue, images: p.image };
   });
@@ -82,6 +90,7 @@ export const InstagramPreview: FC<{
         />
       )}
       <div
+        dir="auto"
         className="text-[14px] font-[400] whitespace-pre-line"
         dangerouslySetInnerHTML={{
           __html: renderContent?.[0]?.text,
@@ -181,6 +190,7 @@ export const InstagramPreview: FC<{
                 <div className="flex flex-col gap-[6px] flex-1">
                   <div className="flex gap-[4px] py-[8px]">
                     <div
+                      dir="auto"
                       className="whitespace-pre-line text-[14px] font-[400] flex-1"
                       dangerouslySetInnerHTML={{
                         __html: value.text,

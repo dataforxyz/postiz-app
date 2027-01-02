@@ -7,7 +7,6 @@ import { getValidationSchemas } from '@gitroom/nestjs-libraries/chat/validation.
 import { VideoManager } from '@gitroom/nestjs-libraries/videos/video.manager';
 import z from 'zod';
 import { checkAuth } from '@gitroom/nestjs-libraries/chat/auth.context';
-import { ensureToolPermission } from '@gitroom/nestjs-libraries/chat/tools/token-scope.utils';
 
 @Injectable()
 export class GenerateVideoOptionsTool implements AgentToolInterface {
@@ -50,27 +49,9 @@ export class GenerateVideoOptionsTool implements AgentToolInterface {
           })
         ),
       }),
-      execute: async (args, options) => {
-        const { context } = args;
-        checkAuth(args, options);
-        ensureToolPermission('read');
+      execute: async (_inputData, context) => {
+        checkAuth(context, 'read');
         const videos = this._videoManagerService.getAllVideos();
-        console.log(
-          JSON.stringify(
-            {
-              video: videos.map((p) => {
-                return {
-                  type: p.identifier,
-                  output: 'vertical|horizontal',
-                  tools: p.tools,
-                  customParams: getValidationSchemas()[p.dto.name],
-                };
-              }),
-            },
-            null,
-            2
-          )
-        );
 
         return {
           video: videos.map((p) => {
