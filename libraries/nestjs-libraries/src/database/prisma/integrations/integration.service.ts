@@ -10,6 +10,7 @@ import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
+  AuthTokenDetails,
   FetchPageInformationResult,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
@@ -24,6 +25,7 @@ import {
   NotEnoughScopes,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { isTemporaryAnswer } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
@@ -486,6 +488,18 @@ export class IntegrationService {
     } catch (e) {
       return false;
     }
+  }
+
+  saveRefreshedTokens(
+    integration: Integration,
+    oneTimeToken: boolean,
+    tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
+  ) {
+    return this._integrationRepository.saveRefreshedTokens(
+      integration,
+      oneTimeToken,
+      tokens
+    );
   }
 
   async disconnectChannel(orgId: string, integration: Integration, err = '') {
@@ -1185,6 +1199,11 @@ export class IntegrationService {
       return [];
     }
 
+    // Don't refresh, and maybe disconnect, a channel that has nothing to read.
+    if (!integrationProvider?.analytics) {
+      return [];
+    }
+
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false &&
       !integrationProvider.noRefreshBeforeCall;
@@ -1198,10 +1217,15 @@ export class IntegrationService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration,
-        cause
-      );
+      let data: false | AuthTokenDetails;
+      try {
+        data = await this._refreshIntegrationService.refreshForAnalytics(
+          getIntegration
+        );
+      } catch (e) {
+        console.log(e);
+        return [];
+      }
       if (!data) {
         return [];
       }
@@ -1274,9 +1298,13 @@ export class IntegrationService {
         await this.disconnectChannel(org.id, getIntegration, e.message);
         return [];
       }
-      if (e instanceof RefreshToken && !forceRefresh) {
+      if (e instanceof RefreshToken && !isTemporaryAnswer(e) && !forceRefresh) {
         if (integrationProvider.supportsTokenRefresh === false) {
-          await this.disconnectChannel(org.id, getIntegration, e.message);
+          await this.disconnectChannel(
+            org.id,
+            getIntegration,
+            ...(e.message ? [e.message] : [])
+          );
           return [];
         }
         return this.checkAnalytics(

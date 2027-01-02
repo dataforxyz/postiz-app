@@ -168,7 +168,6 @@ export class NoAuthIntegrationsController {
 
     // the login that did a reconnect, the channel's root moves to it
     let reconnectedBy: string | undefined;
-
     const {
       error,
       accessToken,
@@ -206,16 +205,20 @@ export class NoAuthIntegrationsController {
 
         if (refresh && integrationProvider.reConnect) {
           console.log('reconnect');
+          // Without it, we can't tell whose tokens these are.
+          if (!auth.id) {
+            throw new Error('The platform did not say who logged in');
+          }
           try {
             const newAuth = await integrationProvider.reConnect(
               auth.id,
               refresh,
               auth.accessToken
             );
-            reconnectedBy = auth.id ? String(auth.id) : undefined;
-            // keep the fresh refresh token and expiration from the new
-            // authentication, otherwise the stored refresh token is wiped and
-            // the channel breaks again as soon as the access token expires
+            // reConnect only looks up the page, so these come from the login.
+            // Keep the fresh refresh token, expiration and scopes from the new
+            // authentication so the channel does not break on expiry.
+            reconnectedBy = String(auth.id);
             return res({
               ...newAuth,
               refreshToken: auth.refreshToken,

@@ -6,6 +6,10 @@ import { text } from 'node:stream/consumers';
 import type { TikTokDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/tiktok.dto';
 import * as timerModule from '@gitroom/helpers/utils/timer';
 import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
   buildTikTokPostUrl,
   parseTikTokPublishStatusText,
   TiktokProvider,
@@ -90,7 +94,10 @@ describe('TiktokProvider OAuth scopes', () => {
     ).resolves.toEqual([]);
     await expect(
       provider.postAnalytics('integration-id', 'access-token', 'video-id', 0)
-    ).resolves.toEqual([]);
+    ).rejects.toMatchObject({
+      status: 'missing_permission',
+      missingScopes: ['video.list'],
+    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -202,6 +209,48 @@ describe('TiktokProvider OAuth scopes', () => {
     });
     expect(result.username).toBeUndefined();
   });
+
+  it.each([
+    [3600, 3600],
+    ['86400', 86400],
+    [undefined, 7200],
+    [null, 7200],
+    [0, 7200],
+    [-5, 7200],
+    ['soon', 7200],
+    [true, 7200],
+    [1e20, 7200],
+  ])(
+    'turns an expires_in of %p into a token lifetime of %i seconds',
+    async (expires_in, lifetime) => {
+      const provider = new TiktokProvider();
+      const answers = () =>
+        jest
+          .spyOn(global, 'fetch')
+          .mockResolvedValueOnce(
+            jsonResponse({
+              access_token: 'access-token',
+              refresh_token: 'refresh-token',
+              scope: 'user.info.basic,video.upload,video.publish',
+              expires_in,
+            })
+          )
+          .mockResolvedValueOnce(
+            jsonResponse({ data: { user: { open_id: 'open-id' } } })
+          );
+
+      answers();
+      await expect(
+        provider.authenticate({ code: 'code', codeVerifier: 'verifier' })
+      ).resolves.toMatchObject({ expiresIn: lifetime });
+
+      answers();
+      await expect(provider.refreshToken('old')).resolves.toMatchObject({
+        refreshToken: 'refresh-token',
+        expiresIn: lifetime,
+      });
+    }
+  );
 
   it('requests username only when the profile scope is configured', async () => {
     process.env.TIKTOK_OAUTH_SCOPES =
@@ -362,7 +411,12 @@ describe('TiktokProvider OAuth scopes', () => {
 });
 
 describe('TiktokProvider video ID parsing and follow-up resolution', () => {
+  beforeEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+  });
+
   afterEach(() => {
+    process.env = ORIGINAL_ENV;
     jest.restoreAllMocks();
   });
 
@@ -491,6 +545,66 @@ describe('TiktokProvider video ID parsing and follow-up resolution', () => {
       id: '7482910384756192519',
       url: 'https://www.tiktok.com/@creatorhandle/photo/7482910384756192519',
     });
+  });
+
+  it.each([
+    ['scope_not_authorized', 401],
+    ['scope_permission_missed', 400],
+  ])(
+    'reports missing_permission when TikTok rejects the account with %s',
+    async (code, status) => {
+      process.env.TIKTOK_OAUTH_SCOPES = 'user.info.basic,video.list';
+      jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValue(
+          new Response(JSON.stringify({ error: { code } }), { status })
+        );
+
+      const error = await new TiktokProvider()
+        .postAnalytics('id', 'token', '123', 0)
+        .catch((err) => err);
+      expect(error).toBeInstanceOf(PostAnalyticsError);
+      expect(error).toMatchObject({
+        status: 'missing_permission',
+        missingScopes: ['video.list'],
+      });
+    }
+  );
+
+  it('lets an invalid token reach the refresh logic from postAnalytics', async () => {
+    process.env.TIKTOK_OAUTH_SCOPES = 'user.info.basic,video.list';
+    jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: { code: 'access_token_invalid' } }),
+          { status: 401 }
+        )
+      );
+
+    await expect(
+      new TiktokProvider().postAnalytics('id', 'token', '123', 0)
+    ).rejects.toBeInstanceOf(RefreshToken);
+  });
+
+  it('separates unpublished TikTok posts from published ones without a public ID', async () => {
+    process.env.TIKTOK_OAUTH_SCOPES = 'user.info.basic,video.list';
+    const provider = new TiktokProvider();
+    jest
+      .spyOn(provider, 'fetch')
+      .mockResolvedValueOnce(
+        textResponse('{"data":{"status":"PROCESSING_UPLOAD"}}')
+      )
+      .mockResolvedValueOnce(
+        textResponse('{"data":{"status":"PUBLISH_COMPLETE"}}')
+      );
+
+    await expect(
+      provider.postAnalytics('id', 'token', 'v_pub_file~v2-1.abc', 0)
+    ).rejects.toMatchObject({ status: 'not_published' });
+    await expect(
+      provider.postAnalytics('id', 'token', 'v_pub_file~v2-1.abc', 0)
+    ).resolves.toEqual([]);
   });
 
   it('resolves v_pub_file publish IDs in postAnalytics without rounding 64-bit video IDs', async () => {

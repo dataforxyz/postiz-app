@@ -11,6 +11,10 @@ import {
   LINKEDIN_API_VERSION,
   LinkedinProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
+import {
+  readRefreshedTokens,
+  RefreshedWithoutProfile,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { Integration } from '@prisma/client';
 import { Plug } from '@gitroom/helpers/decorators/plug.decorator';
@@ -54,7 +58,7 @@ export class LinkedinPageProvider
       access_token: accessToken,
       expires_in,
       refresh_token: refreshToken,
-    } = await (
+    } = await readRefreshedTokens(
       await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
         method: 'POST',
         headers: {
@@ -67,37 +71,48 @@ export class LinkedinPageProvider
           client_secret: process.env.LINKEDIN_CLIENT_SECRET!,
         }),
       })
-    ).json();
+    );
 
-    const { vanityName } = await (
-      await fetch('https://api.linkedin.com/v2/me', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      })
-    ).json();
+    const tokens = { accessToken, refreshToken, expiresIn: expires_in };
 
-    const {
-      name,
-      sub: id,
-      picture,
-    } = await (
-      await fetch('https://api.linkedin.com/v2/userinfo', {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      })
-    ).json();
+    try {
+      const { vanityName } = await (
+        await fetch('https://api.linkedin.com/v2/me', {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        })
+      ).json();
 
-    return {
-      id,
-      accessToken,
-      refreshToken,
-      expiresIn: expires_in,
-      name,
-      picture,
-      username: vanityName,
-    };
+      const {
+        name,
+        sub: id,
+        picture,
+      } = await (
+        await fetch('https://api.linkedin.com/v2/userinfo', {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        })
+      ).json();
+
+      return {
+        id,
+        ...tokens,
+        name,
+        picture,
+        username: vanityName,
+      };
+    } catch (err) {
+      // LinkedIn may have already replaced the refresh token we have stored.
+      throw new RefreshedWithoutProfile({
+        ...tokens,
+        id: '',
+        name: '',
+        picture: '',
+        username: '',
+      });
+    }
   }
 
   override async addComment(

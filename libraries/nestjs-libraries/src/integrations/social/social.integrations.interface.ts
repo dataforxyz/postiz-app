@@ -97,6 +97,19 @@ export interface AnalyticsData {
   previous?: { total: string; from: string; to: string }; // The same metric over the previous period of the same length, when the provider loads it
 }
 
+export type PostAnalyticsStatus =
+  | 'ok'
+  | 'missing_permission'
+  | 'not_published'
+  | 'reconnect_required'
+  | 'unavailable';
+
+export interface PostAnalyticsReport {
+  analytics: AnalyticsData[];
+  status: PostAnalyticsStatus;
+  missingScopes: string[];
+}
+
 
 export type GenerateAuthUrlResponse = {
   url: string;

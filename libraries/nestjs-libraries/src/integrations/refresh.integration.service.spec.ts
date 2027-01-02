@@ -21,6 +21,10 @@ import { RefreshIntegrationService } from './refresh.integration.service';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  RefreshedWithoutProfile,
+  RefreshTokenRejected,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
 import { YoutubeProvider } from './social/youtube.provider';
@@ -50,9 +54,407 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
   describe('IntegrationRepository atomic transition guards', () => {
     const encryption = {
       hasProvider: () => false,
+      encrypt: async (value: string) => value,
       encryptFields: async (row: unknown) => row,
       decrypt: async (value: string) => value,
+      decryptFields: async (row: unknown) => row,
     };
+
+    it('createOrUpdateIntegration keeps the stored refresh token when there is no new one', async () => {
+      const model = {
+        upsert: jest.fn().mockResolvedValue({ id: 'int-1' }),
+        findFirst: jest.fn().mockResolvedValue({ rootInternalId: 'member' }),
+        updateMany: jest.fn(),
+      };
+      const repository = new IntegrationRepository(
+        { model: { integration: model } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        encryption as any,
+        {} as any
+      );
+      const save = async (refreshToken?: string) => {
+        await repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          'page-1',
+          'linkedin-page',
+          'token-B',
+          refreshToken,
+          3600
+        );
+        const { create, update } = model.upsert.mock.lastCall[0];
+        return [create, update, model.updateMany.mock.lastCall[0].data];
+      };
+
+      for (const data of await save('refresh-B')) {
+        expect(data).toMatchObject({
+          token: 'token-B',
+          refreshToken: 'refresh-B',
+        });
+      }
+
+      for (const missing of [undefined, '']) {
+        const [create, update, siblings] = await save(missing);
+        expect(create.refreshToken).toBe('');
+        expect(update).not.toHaveProperty('refreshToken');
+        expect(siblings).not.toHaveProperty('refreshToken');
+        expect(update.token).toBe('token-B');
+      }
+    });
+
+    describe('with two admins of the same LinkedIn pages', () => {
+      const row = (page: string, login: string) => ({
+        id: page,
+        providerIdentifier: 'linkedin-page',
+        organizationId: 'org-1',
+        internalId: page,
+        rootInternalId: login as string | null,
+        token: `${login}-old`,
+        refreshToken: `${login}-refresh-old`,
+        deletedAt: null,
+        disabled: false,
+        inBetweenSteps: false,
+        refreshNeeded: false,
+      });
+      let rows: ReturnType<typeof row>[];
+      let afterRead: () => Promise<unknown>;
+      let afterUpsert: () => Promise<unknown>;
+      let repository: IntegrationRepository;
+
+      const find = (internalId: string) =>
+        rows.find((r) => r.internalId === internalId);
+      const tokens = () =>
+        rows.map((r) => `${r.rootInternalId}: ${r.token}, ${r.refreshToken}`);
+      const matchesWhere = (r: ReturnType<typeof row>, where: any): boolean => {
+        if (!where) return true;
+        if (where.NOT && matchesWhere(r, where.NOT)) return false;
+        if (where.id !== undefined) {
+          if (typeof where.id === 'string' && r.id !== where.id) return false;
+          if (where.id?.not !== undefined && r.id === where.id.not) return false;
+        }
+        if (
+          where.organizationId !== undefined &&
+          r.organizationId !== where.organizationId
+        ) {
+          return false;
+        }
+        if (
+          where.internalId !== undefined &&
+          r.internalId !== where.internalId
+        ) {
+          return false;
+        }
+        if (
+          where.rootInternalId !== undefined &&
+          r.rootInternalId !== where.rootInternalId
+        ) {
+          return false;
+        }
+        if (where.providerIdentifier !== undefined) {
+          if (typeof where.providerIdentifier === 'string') {
+            if (r.providerIdentifier !== where.providerIdentifier) return false;
+          } else if (
+            where.providerIdentifier?.startsWith &&
+            !r.providerIdentifier.startsWith(where.providerIdentifier.startsWith)
+          ) {
+            return false;
+          }
+        }
+        if (where.token !== undefined && r.token !== where.token) return false;
+        if (where.deletedAt === null && r.deletedAt !== null) return false;
+        if (where.disabled !== undefined && r.disabled !== where.disabled)
+          return false;
+        if (
+          where.inBetweenSteps !== undefined &&
+          r.inBetweenSteps !== where.inBetweenSteps
+        ) {
+          return false;
+        }
+        if (
+          where.refreshNeeded !== undefined &&
+          r.refreshNeeded !== where.refreshNeeded
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const reconnect = (page: string, login: string, refreshToken?: string) =>
+        repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          page,
+          'linkedin-page',
+          `${login}-new`,
+          refreshToken,
+          3600,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          login
+        );
+
+      beforeEach(() => {
+        rows = [row('a', 'alice'), row('b', 'alice'), row('c', 'bob')];
+        afterRead = async () => undefined;
+        afterUpsert = async () => undefined;
+        const integration = {
+          upsert: async ({ where, create, update }: any) => {
+            let saved = find(where.organizationId_internalId.internalId);
+            if (saved) {
+              Object.assign(saved, update);
+            } else {
+              saved = {
+                id: create.internalId,
+                deletedAt: null,
+                disabled: false,
+                inBetweenSteps: false,
+                refreshNeeded: false,
+                ...create,
+              };
+              rows.push(saved!);
+            }
+            const result = { ...saved };
+            const next = afterUpsert;
+            afterUpsert = async () => undefined;
+            await next();
+            return result;
+          },
+          findFirst: async ({ where }: any) => {
+            const found = rows.find((r) => matchesWhere(r, where));
+            const result = found ? { ...found } : null;
+            const next = afterRead;
+            afterRead = async () => undefined;
+            await next();
+            return result;
+          },
+          updateMany: async ({ where, data }: any) => {
+            const matched = rows.filter((r) => matchesWhere(r, where));
+            matched.forEach((r) => Object.assign(r, data));
+            return { count: matched.length };
+          },
+        };
+        repository = new IntegrationRepository(
+          { model: { integration } } as any,
+          {} as any,
+          {} as any,
+          {} as any,
+          {} as any,
+          {} as any,
+          encryption as any,
+          {} as any
+        );
+      });
+
+      it('shares new tokens only between channels of the same login', async () => {
+        await reconnect('b', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'alice: alice-new, alice-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-old, bob-refresh-old',
+        ]);
+
+        await reconnect('a', 'bob', 'bob-refresh-new');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('keeps a stored refresh token only for the login it came from', async () => {
+        await reconnect('b', 'alice');
+        expect(tokens()[1]).toBe('alice: alice-new, alice-refresh-old');
+
+        await reconnect('a', 'bob');
+        expect(tokens()[0]).toBe('bob: bob-new, ');
+        expect(tokens()[2]).toBe('bob: bob-new, bob-refresh-old');
+      });
+
+      it('does not mix logins when two reconnects overlap', async () => {
+        afterUpsert = () => reconnect('a', 'bob', 'bob-refresh-new');
+        await reconnect('a', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does not overwrite a reconnect that lands during a posting refresh', async () => {
+        const service = new RefreshIntegrationService(
+          {
+            getSocialIntegration: () => ({
+              oneTimeToken: true,
+              refreshToken: async () => {
+                await reconnect('a', 'bob', 'bob-refresh-new');
+                return { accessToken: 'alice-late' };
+              },
+            }),
+          } as any,
+          repository as any,
+          {} as any
+        );
+        await service.refresh({ ...rows[0] } as any);
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does not keep the refresh token of a page another admin adds at the same time', async () => {
+        afterRead = () => reconnect('d', 'bob', 'bob-refresh-new');
+        await reconnect('d', 'alice');
+        expect(tokens()[3]).toBe('alice: alice-new, ');
+      });
+
+      it('does not keep the refresh token of an old page without a recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await reconnect('a', 'bob');
+        expect(tokens()[0]).toBe('bob: bob-new, ');
+      });
+
+      it('shares tokens with personal LinkedIn channels but not with other platforms', async () => {
+        rows[0].providerIdentifier = 'linkedin';
+        rows[1].providerIdentifier = 'telegram';
+        rows.push(row('d', 'alice'));
+        await reconnect('d', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'alice: alice-new, alice-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-old, bob-refresh-old',
+          'alice: alice-new, alice-refresh-new',
+        ]);
+      });
+
+      const lateRefresh = async (refreshToken?: string) => {
+        const provider = {
+          oneTimeToken: true,
+          refreshToken: jest.fn(async () => {
+            await reconnect('a', 'bob', 'bob-refresh-new');
+            return {
+              accessToken: 'alice-late',
+              refreshToken,
+              expiresIn: 3600,
+            };
+          }),
+        };
+        const service = new RefreshIntegrationService(
+          { getSocialIntegration: () => provider } as any,
+          repository as any,
+          {} as any
+        );
+        await service.refresh({ ...rows[0] } as any);
+      };
+
+      it('does not give a late posting refresh to the channels of the new login', async () => {
+        await lateRefresh('alice-refresh-late');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does the same when the page had no recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await lateRefresh('alice-refresh-late');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('keeps the stored refresh token when posting gets no new one', async () => {
+        for (const login of ['alice', null]) {
+          rows[1].rootInternalId = login;
+          const service = new RefreshIntegrationService(
+            {
+              getSocialIntegration: () => ({
+                oneTimeToken: true,
+                refreshToken: async () => ({ accessToken: 'renewed' }),
+              }),
+            } as any,
+            repository as any,
+            {} as any
+          );
+          await service.refresh({ ...rows[1] } as any);
+          expect(rows[1]).toMatchObject({
+            token: 'renewed',
+            refreshToken: 'alice-refresh-old',
+          });
+        }
+      });
+
+      it('remembers the login of a page that has to be created again', async () => {
+        await reconnect('d', 'bob', 'bob-refresh-new');
+        expect(find('d')).toMatchObject({ rootInternalId: 'bob' });
+      });
+    });
+
+    it('saveRefreshedTokens only replaces the old tokens and keeps the reconnect step', async () => {
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const repository = new IntegrationRepository(
+        { model: { integration: { updateMany } } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        encryption as any,
+        {} as any
+      );
+      const integration = makeIntegration({ rootInternalId: 'member' });
+      const tokens = {
+        accessToken: 'token-B',
+        refreshToken: 'refresh-B',
+        expiresIn: 3600,
+      };
+      const unchanged = {
+        token: integration.token,
+        refreshToken: integration.refreshToken,
+        deletedAt: null as null,
+      };
+
+      await repository.saveRefreshedTokens(integration, false, tokens);
+      await repository.saveRefreshedTokens(integration, true, tokens);
+      // Some platforms only send a new access token.
+      await repository.saveRefreshedTokens(integration, false, {
+        accessToken: 'token-B',
+        refreshToken: undefined as any,
+        expiresIn: NaN,
+      });
+
+      expect(updateMany.mock.calls.map(([{ where }]) => where)).toEqual([
+        { id: 'int-1', ...unchanged },
+        { rootInternalId: 'member', ...unchanged },
+        { id: 'int-1', ...unchanged },
+      ]);
+      const partial = updateMany.mock.calls[2][0].data;
+      expect(partial).not.toHaveProperty('refreshToken');
+      expect(partial.tokenExpiration.getTime()).toBeGreaterThan(Date.now());
+      expect(updateMany.mock.calls[0][0].data).toEqual({
+        token: 'token-B',
+        refreshToken: 'refresh-B',
+        tokenExpiration: expect.any(Date),
+        refreshNeeded: false,
+      });
+    });
     it('disconnectChannel returns true only when transitioning refreshNeeded false -> true on matching non-disabled/non-deleted row', async () => {
       const updateMany = jest
         .fn()
@@ -289,6 +691,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         createOrUpdateIntegration: jest
           .fn()
           .mockResolvedValue(makeIntegration()),
+        saveRefreshedTokens: jest.fn(),
       };
       integrationManager = {
         getSocialIntegration: jest.fn(),
@@ -671,6 +1074,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       const ytIntegration = makeIntegration({
         id: 'yt-1',
         providerIdentifier: 'youtube',
+        rootInternalId: 'google-user',
       });
 
       integrationRepository.needsToBeRefreshed.mockResolvedValue([
@@ -720,6 +1124,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       expect(
         integrationRepository.createOrUpdateIntegration
       ).toHaveBeenCalledTimes(1);
+      // The last argument says which login the tokens belong to.
+      expect(
+        integrationRepository.createOrUpdateIntegration.mock.calls[0][16]
+      ).toBe('google-user');
     });
 
     it('checkAnalytics skips unavailable integrations, avoids proactive refresh on page tokens, and bounds RefreshToken retry', async () => {
@@ -791,7 +1199,8 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).resolves.toEqual([]);
       expect(ytProvider.refreshToken).toHaveBeenCalledTimes(1);
       expect(ytAnalytics).toHaveBeenCalledTimes(2);
-      expect(integrationRepository.getIntegrationById).toHaveBeenLastCalledWith(
+      expect(integrationRepository.getIntegrationById).toHaveBeenNthCalledWith(
+        3,
         'org-1',
         'yt-1',
         ['yt-1']
@@ -929,6 +1338,342 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).rejects.toMatchObject({ status: 400 });
       expect(integrationRepository.getIntegrationById).not.toHaveBeenCalled();
       expect(integrationRepository.updateIntegration).not.toHaveBeenCalled();
+    });
+
+    describe('refreshes started by analytics reads', () => {
+      const refreshToken = jest.fn();
+      const analytics = jest.fn();
+      const expired = makeIntegration({
+        providerIdentifier: 'tiktok',
+        token: 'token-A',
+        refreshToken: 'refresh-A',
+        picture: 'https://example.com/picture.jpg',
+      });
+      const renewed = {
+        id: '',
+        name: '',
+        username: '',
+        accessToken: 'token-B',
+        refreshToken: 'refresh-B',
+        expiresIn: 3600,
+      };
+      const views = [
+        { label: 'Views', percentageChange: 0, data: [] as any[] },
+      ];
+      const read = () =>
+        integrationService.checkAnalytics(
+          { id: 'org-1' } as any,
+          'int-1',
+          // Results are cached per date, so each read needs its own.
+          String(++date)
+        );
+      let date = 1000;
+      // What the database holds. Saving replaces tokens only if they match.
+      let stored: typeof expired;
+      const saveRefreshedTokens = jest.fn();
+
+      beforeEach(() => {
+        jest.spyOn(console, 'log').mockImplementation(() => undefined);
+        refreshToken.mockReset().mockResolvedValue(renewed);
+        analytics.mockReset().mockResolvedValue(views);
+        integrationManager.getSocialIntegration.mockReturnValue({
+          refreshToken,
+          analytics,
+        });
+        stored = { ...expired };
+        integrationRepository.getIntegrationById.mockImplementation(
+          async () => ({ ...stored })
+        );
+        saveRefreshedTokens
+          .mockReset()
+          .mockImplementation(async (old, _oneTimeToken, tokens) => {
+            if (
+              stored.token === old.token &&
+              stored.refreshToken === old.refreshToken &&
+              !stored.deletedAt
+            ) {
+              stored.token = tokens.accessToken;
+              stored.refreshToken = tokens.refreshToken;
+            }
+          });
+        integrationRepository.saveRefreshedTokens = saveRefreshedTokens;
+        integrationRepository.disconnectChannel.mockResolvedValue(true);
+      });
+
+      afterEach(() => jest.restoreAllMocks());
+
+      it('keeps the channel connected after a temporary failure and recovers on the next read', async () => {
+        refreshToken.mockRejectedValueOnce(new TypeError('fetch failed'));
+
+        await expect(read()).resolves.toEqual([]);
+        expect(analytics).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+        expect(notificationService.inAppNotification).not.toHaveBeenCalled();
+
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).toHaveBeenCalledTimes(2);
+      });
+
+      it('disconnects when the platform rejects the refresh token or there is none', async () => {
+        refreshToken.mockRejectedValue(new RefreshTokenRejected('rejected'));
+        await expect(read()).resolves.toEqual([]);
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledWith(
+          'org-1',
+          'int-1',
+          'token-A'
+        );
+        expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
+
+        refreshToken.mockClear();
+        stored.refreshToken = '';
+        await expect(
+          refreshService.refreshForAnalytics({ ...stored })
+        ).resolves.toBe(false);
+        expect(refreshToken).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(
+          2
+        );
+      });
+
+      it('leaves posting refreshes disconnecting on any failure', async () => {
+        refreshToken.mockRejectedValue(new TypeError('fetch failed'));
+        await expect(refreshService.refresh(expired)).resolves.toBe(false);
+        refreshToken.mockRejectedValue(new RefreshedWithoutProfile(renewed));
+        await expect(refreshService.refresh(expired)).resolves.toBe(false);
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(
+          2
+        );
+      });
+
+      it('saves replaced tokens even when the profile could not be loaded', async () => {
+        refreshToken.mockRejectedValue(new RefreshedWithoutProfile(renewed));
+
+        await expect(read()).resolves.toEqual(views);
+        expect(analytics).toHaveBeenCalledWith(
+          expired.internalId,
+          'token-B',
+          expect.any(Number)
+        );
+        expect(stored).toMatchObject({
+          token: 'token-B',
+          refreshToken: 'refresh-B',
+        });
+      });
+
+      it('never refreshes a channel whose platform has no channel analytics', async () => {
+        integrationManager.getSocialIntegration.mockReturnValue({
+          refreshToken,
+        });
+        await expect(read()).resolves.toEqual([]);
+        expect(refreshToken).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
+
+      it('keeps the channel when a refresh returns no access token', async () => {
+        refreshToken.mockResolvedValue({ ...renewed, accessToken: undefined });
+        await expect(read()).resolves.toEqual([]);
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
+
+      it('stops waiting for a hung refresh but still saves its tokens', async () => {
+        jest.useFakeTimers();
+        try {
+          let answer: (tokens: typeof renewed) => void;
+          refreshToken.mockReturnValueOnce(
+            new Promise((resolve) => (answer = resolve))
+          );
+          const first = read();
+          await jest.advanceTimersByTimeAsync(60_000);
+          await expect(first).resolves.toEqual([]);
+
+          // The platform may have retired refresh-A, so it is not sent again.
+          const second = read();
+          await jest.advanceTimersByTimeAsync(60_000);
+          await expect(second).resolves.toEqual([]);
+          expect(refreshToken).toHaveBeenCalledTimes(1);
+          expect(
+            integrationRepository.disconnectChannel
+          ).not.toHaveBeenCalled();
+
+          answer!(renewed);
+          await jest.advanceTimersByTimeAsync(0);
+          expect(stored.token).toBe('token-B');
+
+          await expect(read()).resolves.toEqual(views);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it.each([
+        ['reconnected', { token: 'token-C' }, views],
+        ['half reconnected', { inBetweenSteps: true }, []],
+        ['disabled', { disabled: true }, []],
+        ['deleted', { deletedAt: new Date() }, []],
+      ])(
+        'does not undo a channel being %s during the refresh',
+        async (_name, change, result) => {
+          refreshToken.mockImplementationOnce(async () => {
+            Object.assign(stored, change);
+            return renewed;
+          });
+          await expect(read()).resolves.toEqual(result);
+          expect(stored).toMatchObject(change);
+          expect(
+            integrationRepository.createOrUpdateIntegration
+          ).not.toHaveBeenCalled();
+        }
+      );
+
+      it('does not send a refresh token that was replaced on its own', async () => {
+        stored.refreshToken = 'refresh-B';
+        await expect(
+          refreshService.refreshForAnalytics(expired)
+        ).resolves.toMatchObject({ refreshToken: 'refresh-B' });
+        expect(refreshToken).not.toHaveBeenCalled();
+      });
+
+      it('forgets a refresh that never finishes', async () => {
+        jest.useFakeTimers();
+        try {
+          refreshToken.mockReturnValueOnce(new Promise(() => undefined));
+          const first = read();
+          await jest.advanceTimersByTimeAsync(15 * 60_000);
+          await expect(first).resolves.toEqual([]);
+          await expect(read()).resolves.toEqual(views);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('shares one refresh between pages behind the same one-time login', async () => {
+        const reConnect = jest.fn().mockRejectedValue(new Error('offline'));
+        integrationManager.getSocialIntegration.mockReturnValue({
+          oneTimeToken: true,
+          refreshToken,
+          reConnect,
+        });
+        const page = (id: string) => ({
+          ...expired,
+          id,
+          internalId: id,
+          rootInternalId: 'member',
+        });
+
+        const results = await Promise.all([
+          refreshService.refreshForAnalytics(page('page-1')),
+          refreshService.refreshForAnalytics(page('page-2')),
+        ]);
+
+        expect(results).toEqual([
+          expect.objectContaining({ accessToken: 'token-B' }),
+          expect.objectContaining({ accessToken: 'token-B' }),
+        ]);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+        expect(saveRefreshedTokens).toHaveBeenCalledWith(
+          expect.objectContaining({ rootInternalId: 'member' }),
+          true,
+          renewed
+        );
+      });
+
+      it('checks each page itself after a shared refresh', async () => {
+        const page = (id: string) => ({ ...expired, id });
+        refreshToken.mockImplementationOnce(async () => {
+          integrationRepository.getIntegrationById.mockImplementation(
+            async (_org: string, id: string) => ({
+              ...stored,
+              id,
+              disabled: id === 'page-2',
+            })
+          );
+          return renewed;
+        });
+
+        const results = await Promise.all([
+          refreshService.refreshForAnalytics(page('page-1')),
+          refreshService.refreshForAnalytics(page('page-2')),
+        ]);
+        expect(results).toEqual([
+          expect.objectContaining({ accessToken: 'token-B' }),
+          false,
+        ]);
+      });
+
+      it.each(
+        [new FacebookProvider(), new InstagramProvider()].flatMap((provider) =>
+          [
+            { status: 503, extra: {}, disconnects: 0 },
+            { status: 429, extra: {}, disconnects: 0 },
+            { status: 400, extra: { is_transient: true }, disconnects: 0 },
+            // Longer than what the error keeps of the answer.
+            {
+              status: 400,
+              extra: { message: 'x'.repeat(5000), is_transient: true },
+              disconnects: 0,
+            },
+            { status: 400, extra: {}, disconnects: 1 },
+          ].map((answer) => ({ provider, ...answer }))
+        )
+      )(
+        '$provider.identifier: code 190 with status $status disconnects $disconnects times (case %#)',
+        async ({ provider, status, extra, disconnects }) => {
+          jest.useFakeTimers();
+          try {
+            jest
+              .spyOn(global, 'fetch')
+              .mockImplementation(async () =>
+                Response.json({ error: { code: 190, ...extra } }, { status })
+              );
+            integrationManager.getSocialIntegration.mockReturnValue(provider);
+            const result = read();
+            await jest.advanceTimersByTimeAsync(60_000);
+            await expect(result).resolves.toEqual([]);
+            expect(global.fetch).toHaveBeenCalled();
+            expect(
+              integrationRepository.disconnectChannel
+            ).toHaveBeenCalledTimes(disconnects);
+          } finally {
+            jest.useRealTimers();
+          }
+        }
+      );
+
+      it('uses a refresh token once across parallel reads', async () => {
+        await expect(Promise.all([read(), read(), read()])).resolves.toEqual([
+          views,
+          views,
+          views,
+        ]);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+      });
+
+      it('uses tokens another process saved instead of refreshing or disconnecting', async () => {
+        const saved = { ...expired, token: 'token-C' };
+
+        // Saved before this read started refreshing.
+        integrationRepository.getIntegrationById.mockResolvedValueOnce({
+          ...expired,
+        });
+        stored = saved;
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).not.toHaveBeenCalled();
+
+        // Saved while the platform was rejecting our older refresh token.
+        stored = { ...expired };
+        refreshToken.mockImplementation(async () => {
+          stored = saved;
+          throw new RefreshTokenRejected('used');
+        });
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+
+        expect(analytics.mock.calls.map(([, token]) => token)).toEqual([
+          'token-C',
+          'token-C',
+        ]);
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
     });
 
     it('saveProviderPage clears refreshNeeded and tokenExpiration for non-refreshable page providers', async () => {

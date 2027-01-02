@@ -7,11 +7,16 @@ import {
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
+import {
+  readRefreshedTokens,
+  RefreshedWithoutProfile,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id';
 import {
   BadBody,
   Disconnect,
+  PostAnalyticsError,
   RefreshToken,
   SocialAbstract,
   ValidityMedia,
@@ -134,6 +139,27 @@ function canReadTikTokStats(scopes: string[]) {
 function canReadTikTokVideos(scopes: string[]) {
   return scopes.includes('video.list');
 }
+
+function isTikTokScopeError(err: unknown) {
+  return (
+    err instanceof BadBody &&
+    /scope_not_authorized|scope_permission_missed/.test(
+      JSON.stringify(err.details ?? [])
+    )
+  );
+}
+
+// What TikTok documents. Too short only costs an extra refresh, while too long
+// means using a dead token.
+const DEFAULT_TOKEN_LIFETIME = 2 * 60 * 60;
+
+// Anything outside a minute to a year is not a believable answer.
+const tokenLifetime = (expiresIn: unknown) => {
+  const seconds = Math.floor(Number(expiresIn));
+  return seconds >= 60 && seconds <= 365 * 24 * 60 * 60
+    ? seconds
+    : DEFAULT_TOKEN_LIFETIME;
+};
 
 @Rules(
   [
@@ -408,41 +434,59 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       refresh_token: refreshToken,
     };
 
-    const { access_token, refresh_token, expires_in } = await (
-      await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        method: 'POST',
-        body: new URLSearchParams(value).toString(),
-      })
-    ).json();
-
-    const {
-      data: {
-        user: { avatar_url, display_name, open_id, username },
-      },
-    } = await (
-      await fetch(
-        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(this.scopes)}`,
-        {
-          method: 'GET',
+    const { access_token, refresh_token, expires_in } =
+      await readRefreshedTokens(
+        await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
           headers: {
-            Authorization: `Bearer ${access_token}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
           },
-        }
-      )
-    ).json();
-
-    return {
+          method: 'POST',
+          body: new URLSearchParams(value).toString(),
+        })
+      );
+    const scopes = this.scopes;
+    const tokens = {
       refreshToken: refresh_token,
-      expiresIn: Math.min(Number(expires_in) || 7200, 7200),
+      expiresIn: tokenLifetime(expires_in),
       accessToken: access_token,
-      id: open_id.replace(/-/g, ''),
-      name: display_name,
-      picture: avatar_url || '',
-      username: username,
     };
+
+    try {
+      const {
+        data: {
+          user: { avatar_url, display_name, open_id, username },
+        },
+      } = await (
+        await fetch(
+          `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
+            scopes
+          )}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${access_token}`,
+            },
+          }
+        )
+      ).json();
+
+      return {
+        ...tokens,
+        id: open_id.replace(/-/g, ''),
+        name: display_name,
+        picture: avatar_url || '',
+        username: username,
+      };
+    } catch (err) {
+      // TikTok has already replaced the refresh token we have stored.
+      throw new RefreshedWithoutProfile({
+        ...tokens,
+        id: '',
+        name: '',
+        picture: '',
+        username: '',
+      });
+    }
   }
 
   async generateAuthUrl() {
@@ -485,7 +529,8 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       }${process?.env?.FRONTEND_URL}/integrations/social/tiktok`,
     };
 
-    const { access_token, refresh_token, scope, expires_in } = await (
+    const scopes = this.scopes;
+    const { access_token, refresh_token, expires_in, scope } = await (
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -518,7 +563,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       name: display_name,
       accessToken: access_token,
       refreshToken: refresh_token,
-      expiresIn: Math.min(Number(expires_in) || 7200, 7200),
+      expiresIn: tokenLifetime(expires_in),
       picture: avatar_url,
       username: username,
     };
@@ -1479,7 +1524,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     fromDate: number
   ): Promise<AnalyticsData[]> {
     if (!canReadTikTokVideos(this.scopes)) {
-      return [];
+      throw new PostAnalyticsError('missing_permission', ['video.list']);
     }
 
     const today = dayjs().format('YYYY-MM-DD');
@@ -1489,6 +1534,10 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       const resolvedId = status.postIds[0];
 
       if (!resolvedId) {
+        // Still processing, waiting in the creator's inbox, or failed.
+        if (status.status && status.status !== 'PUBLISH_COMPLETE') {
+          throw new PostAnalyticsError('not_published');
+        }
         return [];
       }
 
@@ -1556,9 +1605,12 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
       return result;
     } catch (err) {
-      if (err instanceof RefreshToken || err instanceof Disconnect) throw err;
-      console.error('Error fetching TikTok post analytics:', err);
-      return [];
+      // The configured scopes only say what we ask for now. An account connected
+      // before video.list was added is only found out when TikTok rejects it.
+      if (isTikTokScopeError(err)) {
+        throw new PostAnalyticsError('missing_permission', ['video.list']);
+      }
+      throw err;
     }
   }
 

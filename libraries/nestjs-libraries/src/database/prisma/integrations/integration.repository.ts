@@ -20,6 +20,7 @@ import {
   EncryptionService,
   integrationEncryptedFields,
 } from '@gitroom/nestjs-libraries/services/encryption.service';
+import type { AuthTokenDetails } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 
 @Injectable()
 export class IntegrationRepository {
@@ -618,15 +619,15 @@ export class IntegrationRepository {
           ]),
         }
       : {};
-
     // A connect that lands on another provider's channel with the same id
     // replaces it: it starts from its own id as root, and keeps no refresh
     // token of the previous provider's login
     const previous =
       expectedRootInternalId === undefined
-        ? await this._integration.model.integration.findUnique({
+        ? await this._integration.model.integration.findFirst({
             where: {
-              organizationId_internalId: { organizationId: org, internalId },
+              organizationId: org,
+              internalId,
               ...(expected
                 ? {
                     id: expected.id,
@@ -635,15 +636,37 @@ export class IntegrationRepository {
                   }
                 : {}),
             },
-            select: { providerIdentifier: true, rootInternalId: true },
+            select: {
+              providerIdentifier: true,
+              rootInternalId: true,
+              refreshToken: true,
+            },
           })
         : null;
     const providerChanges =
-      !!previous && previous.providerIdentifier !== provider;
+      !!previous &&
+      !!previous.providerIdentifier &&
+      previous.providerIdentifier !== provider;
     const movesTo =
       rootInternalId || (providerChanges ? internalId : undefined);
-    const rootChanges =
-      !!previous && !!movesTo && previous.rootInternalId !== movesTo;
+
+    // Platforms may leave refreshToken out when the stored one is still valid.
+    // Never inherit another login's or provider's refresh token. Writing back
+    // the read value for the same login also prevents an overlapping reconnect
+    // from another admin from leaving their refresh token under this login.
+    const ownRefreshToken: { refreshToken?: string } = refreshToken
+      ? { refreshToken }
+      : providerChanges
+      ? { refreshToken: '' }
+      : rootInternalId
+      ? {
+          refreshToken:
+            (!!previous &&
+              (previous.rootInternalId || internalId) === rootInternalId &&
+              previous.refreshToken) ||
+            '',
+        }
+      : {};
 
     // Credentials and their grants must come from the same connect. A
     // provider that reports none cannot inherit another login's grants.
@@ -665,12 +688,7 @@ export class IntegrationRepository {
       providerIdentifier: provider,
       token,
       scopes: grantedScopes,
-      // never wipe a stored refresh token with an empty one, unless the
-      // channel moves to another login: the previous login's refresh token
-      // would keep renewing its tokens under the new login's root
-      ...(refreshToken || rootChanges || providerChanges
-        ? { refreshToken }
-        : {}),
+      ...ownRefreshToken,
       ...expiration,
       internalId,
       organizationId: org,
@@ -681,6 +699,11 @@ export class IntegrationRepository {
       // tokens to every channel of the previous login, in any organization
       ...(movesTo ? { rootInternalId: movesTo } : {}),
     };
+
+    const siblingProviderFilter =
+      provider === 'linkedin' || provider === 'linkedin-page'
+        ? { startsWith: 'linkedin' }
+        : provider;
 
     const copyToSameLogin = async (
       rootId: string | null,
@@ -697,10 +720,9 @@ export class IntegrationRepository {
           {
             NOT: except,
             rootInternalId: rootId,
-            // only the same provider's ids come from the same login: another
-            // provider's id can be anything its server answers, and would get
-            // these tokens just by matching the string
-            providerIdentifier: provider,
+            // "linkedin" and "linkedin-page" share logins; other platforms stay
+            // isolated to their own providerIdentifier.
+            providerIdentifier: siblingProviderFilter,
             // a deleted channel must not keep receiving the login's tokens
             deletedAt: null,
             ...(expectedRootInternalId !== undefined
@@ -788,7 +810,6 @@ export class IntegrationRepository {
       }
       return this.decryptTokens(reconnected);
     }
-
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -825,12 +846,84 @@ export class IntegrationRepository {
     if (oneTimeToken) {
       // the root of the row just written: reading it back in a second query
       // could see a root a concurrent reconnect moved in between
-      await copyToSameLogin(upsert.rootInternalId, {
+      await copyToSameLogin(upsert.rootInternalId || internalId, {
         id: upsert.id,
       });
     }
 
     return this.decryptTokens(upsert);
+  }
+
+  /**
+   * Replaces the tokens only where the old ones are still stored, so it never
+   * overwrites a reconnected channel. It keeps a deleted channel deleted and
+   * leaves a disabled or half-connected one as it is. With one-time tokens,
+   * every channel behind the same login gets the new ones.
+   */
+  async saveRefreshedTokens(
+    integration: Integration,
+    oneTimeToken: boolean,
+    tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
+  ) {
+    const { accessToken, refreshToken, expiresIn } = tokens;
+    const encryptedAccessToken = await this._encryptionService.encrypt(
+      accessToken
+    );
+    const encryptedRefreshToken = refreshToken
+      ? await this._encryptionService.encrypt(refreshToken)
+      : undefined;
+    const baseWhere: Prisma.IntegrationWhereInput = {
+      ...(oneTimeToken && integration.rootInternalId
+        ? { rootInternalId: integration.rootInternalId }
+        : { id: integration.id }),
+      deletedAt: null,
+    };
+    let where: Prisma.IntegrationWhereInput;
+    if (!this._encryptionService.hasProvider()) {
+      where = {
+        ...baseWhere,
+        token: integration.token,
+        refreshToken: integration.refreshToken,
+      };
+    } else {
+      const rows = await this._integration.model.integration.findMany({
+        where: baseWhere,
+        select: { id: true, token: true, refreshToken: true },
+      });
+      const matchingIds: string[] = [];
+      const matchingTokens: string[] = [];
+      for (const row of rows) {
+        if (
+          (await this._encryptionService.decrypt(row.token)) ===
+            integration.token &&
+          (await this._encryptionService.decrypt(row.refreshToken || '')) ===
+            (integration.refreshToken || '')
+        ) {
+          matchingIds.push(row.id);
+          matchingTokens.push(row.token);
+        }
+      }
+      where = {
+        ...baseWhere,
+        id: { in: matchingIds },
+        token: { in: matchingTokens },
+      };
+    }
+    return this._integration.model.integration.updateMany({
+      where,
+      data: {
+        token: encryptedAccessToken,
+        // Without a new one, the old one is still valid.
+        ...(encryptedRefreshToken
+          ? { refreshToken: encryptedRefreshToken }
+          : {}),
+        tokenExpiration: new Date(
+          Date.now() + (expiresIn || 999999999) * 1000
+        ),
+        // It was only set because the tokens replaced here stopped working.
+        refreshNeeded: false,
+      },
+    });
   }
 
   async needsToBeRefreshed() {

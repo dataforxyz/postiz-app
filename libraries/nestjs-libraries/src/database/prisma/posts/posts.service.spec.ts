@@ -46,7 +46,10 @@ import {
   BadRequestException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { YoutubeProvider } from '@gitroom/nestjs-libraries/integrations/social/youtube.provider';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { PostsService } from './posts.service';
@@ -104,6 +107,7 @@ describe('PostsService', () => {
   };
   const refreshIntegrationService = {
     refresh: jest.fn(),
+    refreshForAnalytics: jest.fn(),
   };
 
   let service: PostsService;
@@ -907,7 +911,9 @@ describe('PostsService', () => {
     }
 
     expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(postAnalytics).not.toHaveBeenCalled();
   });
 
@@ -946,7 +952,9 @@ describe('PostsService', () => {
     await expect(
       service.checkPostAnalytics('org-1', 'post-1', 30)
     ).resolves.toEqual(insights);
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(postAnalytics).toHaveBeenCalledTimes(1);
 
     // For non-refreshable Instagram, RefreshToken disconnects directly using the original
@@ -962,7 +970,9 @@ describe('PostsService', () => {
       'org-1',
       postRecord.integration
     );
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
 
     // Disconnect (e.g. Meta checkpoint subcode 459) also disconnects directly
     // instead of being swallowed.
@@ -1009,14 +1019,16 @@ describe('PostsService', () => {
       },
     };
     postRepository.getPostById.mockResolvedValue(ytPost);
-    refreshIntegrationService.refresh.mockResolvedValueOnce({
+    refreshIntegrationService.refreshForAnalytics.mockResolvedValueOnce({
       accessToken: 'new-token',
     });
 
     await expect(
       service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
     ).resolves.toEqual([]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(ytAnalytics).toHaveBeenCalledTimes(2);
 
     // If a concurrent reconnect already replaced token-A with token-B before the retry reload
@@ -1044,7 +1056,9 @@ describe('PostsService', () => {
     await expect(
       service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
     ).resolves.toEqual(insights);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(ytAnalytics).toHaveBeenNthCalledWith(
       2,
       'yt-chan',
@@ -1053,6 +1067,194 @@ describe('PostsService', () => {
       30,
       expect.objectContaining({ token: 'token-B' })
     );
+  });
+
+  describe('getPostAnalyticsReport', () => {
+    const views = [
+      {
+        label: 'Views',
+        percentageChange: 0,
+        data: [{ total: '1', date: '2026-12-28' }],
+      },
+    ];
+    const postAnalytics = jest.fn();
+    const mockPost = (post = {}, integration = {}) =>
+      postRepository.getPostById.mockResolvedValue({
+        id: 'post-1',
+        releaseId: 'vid-1',
+        integrationId: 'int-1',
+        integration: {
+          id: 'int-1',
+          providerIdentifier: 'youtube',
+          internalId: 'chan-1',
+          token: 'token-A',
+          tokenExpiration: new Date('2100-01-01T00:00:00.000Z'),
+          refreshNeeded: false,
+          disabled: false,
+          deletedAt: null,
+          inBetweenSteps: false,
+          ...integration,
+        },
+        ...post,
+      });
+    const report = (allowed?: string[]) =>
+      service.getPostAnalyticsReport('org-1', 'post-1', 30, allowed);
+    const empty = (status: string, missingScopes: string[] = []) => ({
+      analytics: [],
+      status,
+      missingScopes,
+    });
+
+    beforeEach(() => {
+      jest.spyOn(console, 'log').mockImplementation(() => undefined);
+      postAnalytics.mockReset().mockResolvedValue(views);
+      refreshIntegrationService.refreshForAnalytics.mockReset();
+      integrationManager.getSocialIntegration.mockReturnValue({
+        postAnalytics,
+      });
+      mockPost();
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('returns analytics with an ok status', async () => {
+      await expect(report()).resolves.toEqual({
+        analytics: views,
+        status: 'ok',
+        missingScopes: [],
+      });
+    });
+
+    it.each([
+      ['not_published', { releaseId: null }, {}],
+      ['unavailable', { releaseId: 'missing' }, {}],
+      ['reconnect_required', { integration: null }, {}],
+      ['reconnect_required', {}, { deletedAt: new Date() }],
+      ['reconnect_required', {}, { refreshNeeded: true }],
+      ['reconnect_required', {}, { inBetweenSteps: true }],
+      ['unavailable', {}, { disabled: true }],
+    ])(
+      'reports %s for post %j and channel %j',
+      async (status, post, channel) => {
+        mockPost(post, channel);
+        await expect(report()).resolves.toEqual(empty(status));
+        expect(postAnalytics).not.toHaveBeenCalled();
+      }
+    );
+
+    it('does not reveal whether a post outside the token channels exists', async () => {
+      mockPost({ releaseId: null });
+      await expect(report(['int-2'])).resolves.toEqual(empty('unavailable'));
+      postRepository.getPostById.mockResolvedValue(null);
+      await expect(report(['int-2'])).resolves.toEqual(empty('unavailable'));
+    });
+
+    it('reports the reason a provider gives, and keeps the plain response an empty array', async () => {
+      postAnalytics.mockRejectedValue(
+        new PostAnalyticsError('missing_permission', ['video.list'])
+      );
+      await expect(report()).resolves.toEqual(
+        empty('missing_permission', ['video.list'])
+      );
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+      expect(
+        refreshIntegrationService.refreshForAnalytics
+      ).not.toHaveBeenCalled();
+    });
+
+    it('reports unavailable for empty results, provider errors and unsupported providers', async () => {
+      postAnalytics.mockResolvedValueOnce([]);
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      postAnalytics.mockRejectedValueOnce(new Error('boom'));
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      integrationManager.getSocialIntegration.mockReturnValue({});
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+    });
+
+    it('ignores a token error sent with a temporary failure', async () => {
+      integrationManager.getSocialIntegration.mockReturnValue({
+        supportsTokenRefresh: false,
+        postAnalytics,
+      });
+      for (const answer of [{ isTransient: true }, { httpStatus: 503 }]) {
+        mockPost();
+        postAnalytics.mockRejectedValueOnce(
+          Object.assign(new RefreshToken('facebook', '{}', ''), answer)
+        );
+        await expect(report()).resolves.toEqual(empty('unavailable'));
+      }
+      expect(integrationService.disconnectChannel).not.toHaveBeenCalled();
+    });
+
+    it('refreshes a rejected token once before asking for a reconnect', async () => {
+      const rejected = new RefreshToken('youtube', '{}', '');
+      refreshIntegrationService.refreshForAnalytics.mockResolvedValue({
+        accessToken: 'token-B',
+      });
+      postAnalytics.mockRejectedValueOnce(rejected);
+      await expect(report()).resolves.toMatchObject({ status: 'ok' });
+      expect(postAnalytics).toHaveBeenLastCalledWith(
+        'chan-1',
+        'token-B',
+        'vid-1',
+        30,
+        expect.objectContaining({ id: 'int-1' })
+      );
+
+      mockPost();
+      postAnalytics.mockRejectedValue(rejected);
+      await expect(report()).resolves.toEqual(empty('reconnect_required'));
+      expect(
+        refreshIntegrationService.refreshForAnalytics
+      ).toHaveBeenCalledTimes(2);
+
+      mockPost();
+      refreshIntegrationService.refreshForAnalytics.mockResolvedValue(false);
+      await expect(report()).resolves.toEqual(empty('reconnect_required'));
+
+      refreshIntegrationService.refreshForAnalytics.mockRejectedValue(
+        new Error('boom')
+      );
+      await expect(report()).resolves.toEqual(empty('unavailable'));
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual([]);
+    });
+
+    it('keeps the missing marker in the plain response', async () => {
+      mockPost({ releaseId: 'missing' });
+      await expect(
+        service.checkPostAnalytics('org-1', 'post-1', 30)
+      ).resolves.toEqual({ missing: true });
+    });
+  });
+
+  it('getMissingContent returns nothing when a refresh fails temporarily', async () => {
+    const missing = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({ missing });
+    postRepository.getPostById.mockResolvedValue({
+      id: 'post-1',
+      releaseId: 'missing',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'tiktok',
+        token: 'token-A',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+      },
+    });
+    refreshIntegrationService.refreshForAnalytics.mockRejectedValue(
+      new TypeError('fetch failed')
+    );
+
+    await expect(service.getMissingContent('org-1', 'post-1')).resolves.toEqual(
+      []
+    );
+    expect(missing).not.toHaveBeenCalled();
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(integrationService.disconnectChannel).not.toHaveBeenCalled();
   });
 
   it('getMissingContent skips unavailable integrations and bounds RefreshToken retry', async () => {
@@ -1081,7 +1283,9 @@ describe('PostsService', () => {
       []
     );
     expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(missing).not.toHaveBeenCalled();
 
     // Active integration whose missing() throws RefreshToken even after refresh() returns a new token:
@@ -1089,7 +1293,7 @@ describe('PostsService', () => {
     missing.mockRejectedValue(
       new RefreshToken('youtube', '{}', { message: 'expired' } as any)
     );
-    refreshIntegrationService.refresh.mockResolvedValueOnce({
+    refreshIntegrationService.refreshForAnalytics.mockResolvedValueOnce({
       accessToken: 'fresh-token',
     });
     postRepository.getPostById.mockResolvedValue({
@@ -1112,7 +1316,9 @@ describe('PostsService', () => {
     await expect(
       service.getMissingContent('org-1', 'post-2', false, ['int-2'])
     ).resolves.toEqual([]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(missing).toHaveBeenCalledTimes(2);
 
     // If a concurrent reconnect replaced token-A with token-B (even with an expired date),
@@ -1162,7 +1368,9 @@ describe('PostsService', () => {
     await expect(
       service.getMissingContent('org-1', 'post-2', false, ['int-2'])
     ).resolves.toEqual([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(missing).toHaveBeenNthCalledWith(2, 'yt-1', 'token-B');
   });
 });

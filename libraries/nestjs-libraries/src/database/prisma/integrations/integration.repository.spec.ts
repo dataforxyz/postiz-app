@@ -430,7 +430,7 @@ describe('IntegrationRepository token transitions', () => {
     );
     expect(integration.updateMany.mock.calls[1][0].where).toMatchObject({
       rootInternalId: 'login',
-      providerIdentifier: 'linkedin-page',
+      providerIdentifier: { startsWith: 'linkedin' },
       token: 'old-access',
       disabled: false,
       deletedAt: null,

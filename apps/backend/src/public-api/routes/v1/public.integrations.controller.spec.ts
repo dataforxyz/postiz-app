@@ -68,6 +68,8 @@ describe('PublicIntegrationsController', () => {
     updatePostDate: jest.fn(),
     getInternalPostsByIds: jest.fn(),
     getInternalPostsByIntegrationWindow: jest.fn(),
+    checkPostAnalytics: jest.fn(),
+    getPostAnalyticsReport: jest.fn(),
   };
   const mediaService = { saveFile: jest.fn() };
   const notificationService = {};
@@ -845,5 +847,38 @@ describe('PublicIntegrationsController', () => {
     } finally {
       delete process.env.RESTRICT_UPLOAD_DOMAINS;
     }
+  });
+
+  it('adds the analytics status only when includeStatus=true', async () => {
+    const report = {
+      analytics: [] as unknown[],
+      status: 'unavailable',
+      missingScopes: [] as string[],
+    };
+    postsService.checkPostAnalytics.mockResolvedValue({ missing: true });
+    postsService.getPostAnalyticsReport.mockResolvedValue(report);
+    const request = {
+      tokenScopes: { permissions: ['read'], integrationIds: ['integration-1'] },
+    };
+    const get = (includeStatus?: string) =>
+      controller.getPostAnalytics(
+        { id: 'org-1' } as any,
+        'post-1',
+        '30',
+        includeStatus as any,
+        request as any
+      );
+
+    await expect(get()).resolves.toEqual({ missing: true });
+    await expect(get('false')).resolves.toEqual({ missing: true });
+    expect(postsService.getPostAnalyticsReport).not.toHaveBeenCalled();
+
+    await expect(get('true')).resolves.toEqual(report);
+    expect(postsService.getPostAnalyticsReport).toHaveBeenCalledWith(
+      'org-1',
+      'post-1',
+      30,
+      ['integration-1']
+    );
   });
 });

@@ -19,6 +19,8 @@ import { createReadStream, readFileSync, statSync } from 'fs';
 import { resolve, sep } from 'path';
 import { Readable } from 'stream';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
+import { parseMetaGraphError } from '@gitroom/nestjs-libraries/integrations/social/meta-graph';
+import type { PostAnalyticsStatus } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 
 // Media reads answer headers in well under a second and the chunk sizes the
 // providers ask for finish in under two, with the slowest healthy read we
@@ -197,11 +199,35 @@ export class BadBody extends ApplicationFailure {
   }
 }
 
+// What the platform's answer said, read before the body is truncated above. Not
+// enumerable, so it stays out of the serialized errors that handleErrors
+// searches for known messages.
+const withAnswer = <T extends Error>(
+  err: T,
+  httpStatus: number,
+  json: string
+): T =>
+  Object.defineProperties(err, {
+    httpStatus: { value: httpStatus },
+    isTransient: { value: !!parseMetaGraphError(json)?.is_transient },
+  });
+
 export class NotEnoughScopes {
   constructor(
     public message = 'Not enough scopes, when choosing a provider, please add all the scopes',
     public returnURL?: string
   ) {}
+}
+
+// Thrown by a provider's postAnalytics when it knows why there is nothing to
+// return. Any other error is reported to callers as "unavailable".
+export class PostAnalyticsError extends Error {
+  constructor(
+    public status: Exclude<PostAnalyticsStatus, 'ok'>,
+    public missingScopes: string[] = []
+  ) {
+    super(`Post analytics: ${status}`);
+  }
 }
 
 function safeStringify(obj: any) {
@@ -807,7 +833,11 @@ export abstract class SocialAbstract {
     if (totalRetries > 2) {
       // Include the platform's actual response body so the failure is
       // diagnosable, instead of an empty '{}'.
-      throw new BadBody(identifier, json, options.body || '{}', message);
+      throw withAnswer(
+        new BadBody(identifier, json, options.body || '{}', message),
+        request.status,
+        json
+      );
     }
 
     const handleError = this.handleErrors(
@@ -859,19 +889,22 @@ export abstract class SocialAbstract {
         (handleError?.type === 'refresh-token' || !handleError)) ||
       handleError?.type === 'refresh-token'
     ) {
-      throw new RefreshToken(
-        identifier,
-        json,
-        options.body!,
-        handleError?.value
+      throw withAnswer(
+        new RefreshToken(identifier, json, options.body!, handleError?.value),
+        request.status,
+        json
       );
     }
 
-    throw new BadBody(
-      identifier,
-      json,
-      options.body!,
-      handleError?.value || 'Unknown Error'
+    throw withAnswer(
+      new BadBody(
+        identifier,
+        json,
+        options.body!,
+        handleError?.value || 'Unknown Error'
+      ),
+      request.status,
+      json
     );
   }
 
