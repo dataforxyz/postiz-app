@@ -23,8 +23,8 @@ const linkedinInvalid = {
   error_description:
     'The provided authorization grant or refresh token is invalid, expired or revoked',
 };
-const metaError = (code: number) => ({
-  error: { message: 'Meta error', type: 'OAuthException', code },
+const metaError = (code: number, extra = {}) => ({
+  error: { message: 'Meta error', type: 'OAuthException', code, ...extra },
 });
 
 describe('Telling a rejected refresh token from a temporary failure', () => {
@@ -99,6 +99,9 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     [503, '<html>Service Unavailable</html>'],
     [200, '<html>Maintenance</html>'],
     [503, { error: 'invalid_grant' }],
+    [429, metaError(190)],
+    [503, metaError(190)],
+    [400, metaError(190, { is_transient: true })],
     [400, metaError(4)],
     [401, metaError(2)],
     [401, { error: 'invalid_client' }],

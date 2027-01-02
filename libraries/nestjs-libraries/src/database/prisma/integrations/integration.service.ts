@@ -195,6 +195,18 @@ export class IntegrationService {
     }
   }
 
+  saveRefreshedTokens(
+    integration: Integration,
+    oneTimeToken: boolean,
+    tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
+  ) {
+    return this._integrationRepository.saveRefreshedTokens(
+      integration,
+      oneTimeToken,
+      tokens
+    );
+  }
+
   async disconnectChannel(
     orgId: string,
     integration: Integration,

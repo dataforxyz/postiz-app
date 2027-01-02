@@ -43,6 +43,43 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
     }) as any;
 
   describe('IntegrationRepository atomic transition guards', () => {
+    it('saveRefreshedTokens only replaces the old tokens and keeps the reconnect step', async () => {
+      const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+      const repository = new IntegrationRepository(
+        { model: { integration: { updateMany } } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+      const integration = makeIntegration({ rootInternalId: 'member' });
+      const tokens = {
+        accessToken: 'token-B',
+        refreshToken: 'refresh-B',
+        expiresIn: 3600,
+      };
+      const unchanged = {
+        token: integration.token,
+        refreshToken: integration.refreshToken,
+        deletedAt: null as null,
+      };
+
+      await repository.saveRefreshedTokens(integration, false, tokens);
+      await repository.saveRefreshedTokens(integration, true, tokens);
+
+      expect(updateMany.mock.calls.map(([{ where }]) => where)).toEqual([
+        { id: 'int-1', ...unchanged },
+        { rootInternalId: 'member', ...unchanged },
+      ]);
+      expect(updateMany.mock.calls[0][0].data).toEqual({
+        token: 'token-B',
+        refreshToken: 'refresh-B',
+        tokenExpiration: expect.any(Date),
+        refreshNeeded: false,
+      });
+    });
+
     it('disconnectChannel returns true only when transitioning refreshNeeded false -> true on matching non-disabled/non-deleted row', async () => {
       const updateMany = jest
         .fn()
@@ -219,6 +256,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         updateIntegration: jest.fn(),
         checkForDeletedOnceAndUpdate: jest.fn(),
         createOrUpdateIntegration: jest.fn(),
+        saveRefreshedTokens: jest.fn(),
       };
       integrationManager = {
         getSocialIntegration: jest.fn(),
@@ -564,6 +602,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           String(++date)
         );
       let date = 1000;
+      // What the database holds. Saving replaces tokens only if they match.
+      let stored: typeof expired;
+      const saveRefreshedTokens = jest.fn();
 
       beforeEach(() => {
         jest.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -573,9 +614,19 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           refreshToken,
           analytics,
         });
+        stored = { ...expired };
         integrationRepository.getIntegrationById.mockImplementation(
-          async () => ({ ...expired })
+          async () => ({ ...stored })
         );
+        saveRefreshedTokens
+          .mockReset()
+          .mockImplementation(async (old, _oneTimeToken, tokens) => {
+            if (stored.token === old.token && !stored.deletedAt) {
+              stored.token = tokens.accessToken;
+              stored.refreshToken = tokens.refreshToken;
+            }
+          });
+        integrationRepository.saveRefreshedTokens = saveRefreshedTokens;
         integrationRepository.disconnectChannel.mockResolvedValue(true);
       });
 
@@ -604,8 +655,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
 
         refreshToken.mockClear();
+        stored.refreshToken = '';
         await expect(
-          refreshService.refreshForAnalytics({ ...expired, refreshToken: '' })
+          refreshService.refreshForAnalytics({ ...stored })
         ).resolves.toBe(false);
         expect(refreshToken).not.toHaveBeenCalled();
         expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(
@@ -632,20 +684,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           'token-B',
           expect.any(Number)
         );
-        expect(
-          integrationRepository.createOrUpdateIntegration.mock.calls[0]
-        ).toEqual(expect.arrayContaining(['token-B', 'refresh-B', 3600]));
-      });
-
-      it('saves replaced tokens without uploading the picture again', async () => {
-        const uploadSimple = jest.fn().mockRejectedValue(new Error('storage'));
-        (integrationService as any).storage = { uploadSimple };
-
-        await expect(read()).resolves.toEqual(views);
-        expect(uploadSimple).not.toHaveBeenCalled();
-        expect(
-          integrationRepository.createOrUpdateIntegration
-        ).toHaveBeenCalledTimes(1);
+        expect(stored).toMatchObject({
+          token: 'token-B',
+          refreshToken: 'refresh-B',
+        });
       });
 
       it('never refreshes a channel whose platform has no channel analytics', async () => {
@@ -685,9 +727,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
           answer!(renewed);
           await jest.advanceTimersByTimeAsync(0);
-          expect(
-            integrationRepository.createOrUpdateIntegration
-          ).toHaveBeenCalledTimes(1);
+          expect(stored.token).toBe('token-B');
 
           await expect(read()).resolves.toEqual(views);
         } finally {
@@ -697,22 +737,31 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
       it.each([
         ['reconnected', { token: 'token-C' }, views],
-        ['being reconnected', { token: 'temp', inBetweenSteps: true }, []],
+        ['being reconnected', { inBetweenSteps: true }, []],
+        ['disabled', { disabled: true }, []],
         ['deleted', { deletedAt: new Date() }, []],
       ])(
-        'does not overwrite a channel %s during the refresh',
+        'does not undo a channel being %s during the refresh',
         async (_name, change, result) => {
-          integrationRepository.getIntegrationById
-            .mockResolvedValueOnce({ ...expired })
-            .mockResolvedValueOnce({ ...expired })
-            .mockResolvedValueOnce({ ...expired, ...change });
+          refreshToken.mockImplementationOnce(async () => {
+            Object.assign(stored, change);
+            return renewed;
+          });
           await expect(read()).resolves.toEqual(result);
-          expect(refreshToken).toHaveBeenCalledTimes(1);
+          expect(stored).toMatchObject(change);
           expect(
             integrationRepository.createOrUpdateIntegration
           ).not.toHaveBeenCalled();
         }
       );
+
+      it('does not send a refresh token that was replaced on its own', async () => {
+        stored.refreshToken = 'refresh-B';
+        await expect(
+          refreshService.refreshForAnalytics(expired)
+        ).resolves.toMatchObject({ refreshToken: 'refresh-B' });
+        expect(refreshToken).not.toHaveBeenCalled();
+      });
 
       it('forgets a refresh that never finishes', async () => {
         jest.useFakeTimers();
@@ -746,11 +795,16 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           refreshService.refreshForAnalytics(page('page-2')),
         ]);
 
-        expect(results).toEqual([renewed, renewed]);
+        expect(results).toEqual([
+          expect.objectContaining({ accessToken: 'token-B' }),
+          expect.objectContaining({ accessToken: 'token-B' }),
+        ]);
         expect(refreshToken).toHaveBeenCalledTimes(1);
-        expect(
-          integrationRepository.createOrUpdateIntegration
-        ).toHaveBeenCalledTimes(1);
+        expect(saveRefreshedTokens).toHaveBeenCalledWith(
+          expect.objectContaining({ rootInternalId: 'member' }),
+          true,
+          renewed
+        );
       });
 
       it('uses a refresh token once across parallel reads', async () => {
@@ -773,11 +827,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         expect(refreshToken).not.toHaveBeenCalled();
 
         // Saved while the platform was rejecting our older refresh token.
-        refreshToken.mockRejectedValue(new RefreshTokenRejected('used'));
-        integrationRepository.getIntegrationById
-          .mockResolvedValueOnce({ ...expired })
-          .mockResolvedValueOnce({ ...expired })
-          .mockResolvedValueOnce(saved);
+        refreshToken.mockImplementation(async () => {
+          stored = saved;
+          throw new RefreshTokenRejected('used');
+        });
         await expect(read()).resolves.toEqual(views);
         expect(refreshToken).toHaveBeenCalledTimes(1);
 

@@ -35,7 +35,7 @@ export function tokenRefreshError(status: number, body: any): Error {
     status !== 429 &&
     status < 500 &&
     (code === 'invalid_grant' ||
-      isMetaTokenExpiredOrRevoked(metaError) ||
+      (isMetaTokenExpiredOrRevoked(metaError) && !metaError?.is_transient) ||
       ((code === 'invalid_request' || typeof code === 'number') &&
         REJECTED_DESCRIPTION.test(
           body?.error_description ?? body?.message ?? ''
@@ -62,10 +62,11 @@ export function throwGoogleRefreshError(err: any): never {
 }
 
 // Threads refreshes through SocialAbstract.fetch, which has read the response
-// and treats any unknown 401 as an expired token.
+// and treats any unknown 401 as an expired token. An error without a status
+// never got an answer.
 export function throwThreadsRefreshError(err: any): never {
   const metaError = parseMetaGraphError(err?.details?.[0]?.json ?? '');
-  throw isMetaTokenExpiredOrRevoked(metaError)
-    ? new RefreshTokenRejected(err.message)
+  throw err?.httpStatus && metaError
+    ? tokenRefreshError(err.httpStatus, { error: metaError })
     : err;
 }

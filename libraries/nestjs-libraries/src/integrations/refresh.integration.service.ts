@@ -13,7 +13,7 @@ import {
 } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 
 const READER_DEADLINE = 60_000;
-// Longer than our HTTP clients wait, for the ones that never give up.
+// Well past the usual HTTP timeouts, for clients that never give up.
 const FORGET_HUNG_REFRESH = 15 * 60_000;
 
 const isUsable = (integration: Integration) =>
@@ -44,15 +44,9 @@ export class RefreshIntegrationService {
   async refreshForAnalytics(
     integration: Integration
   ): Promise<false | AuthTokenDetails> {
-    // Some platforms accept a refresh token once, so parallel reads share it.
-    // With one-time tokens, so do all the channels behind the same login.
-    const { oneTimeToken } = this._integrationManager.getSocialIntegration(
-      integration.providerIdentifier
-    );
-    const key =
-      oneTimeToken && integration.rootInternalId
-        ? `${integration.organizationId}:${integration.rootInternalId}`
-        : integration.id;
+    // Some platforms accept a refresh token once, and LinkedIn pages behind one
+    // login hold the same one, so reads share the refresh by its token.
+    const key = integration.refreshToken || integration.id;
 
     // A reader that gives up must not start a second refresh. The first one may
     // already have used the refresh token without having saved the new one.
@@ -95,32 +89,63 @@ export class RefreshIntegrationService {
     if (!before || !isUsable(before)) {
       return false;
     }
-    if (before.token !== integration.token) {
+    if (this.wasRenewed(integration, before)) {
       return this.savedTokens(before);
     }
+
+    const socialProvider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
 
     try {
       if (!integration.refreshToken) {
         throw new RefreshTokenRejected('There is no refresh token');
       }
-      return await this.refresh(integration, '', true);
+
+      const tokens = await socialProvider
+        .refreshToken(integration.refreshToken)
+        .catch((err) => {
+          if (err instanceof RefreshedWithoutProfile) {
+            return err.tokens;
+          }
+          throw err;
+        });
+      if (!tokens?.accessToken) {
+        throw new Error('The token refresh returned no access token');
+      }
+
+      // reConnect is skipped: where tokens can be refreshed it returns the same
+      // access token, and a failure there would lose the new tokens.
+      await this._integrationService.saveRefreshedTokens(
+        integration,
+        !!socialProvider.oneTimeToken,
+        tokens
+      );
     } catch (err) {
       if (!(err instanceof RefreshTokenRejected)) {
         throw err;
       }
 
       // Posting may have used this refresh token first and saved new ones.
-      const after = await this.reload(integration);
-      if (after && after.token !== integration.token) {
-        return isUsable(after) && this.savedTokens(after);
+      const latest = await this.reload(integration);
+      if (!latest || !this.wasRenewed(integration, latest)) {
+        await this._integrationService.disconnectChannel(
+          integration.organizationId,
+          integration
+        );
+        return false;
       }
-
-      await this._integrationService.disconnectChannel(
-        integration.organizationId,
-        integration
-      );
-      return false;
     }
+
+    // The channel may have been reconnected, disabled or deleted meanwhile.
+    const after = await this.reload(integration);
+    return !!after && isUsable(after) && this.savedTokens(after);
+  }
+
+  private wasRenewed(before: Integration, after: Integration) {
+    return (
+      after.token !== before.token || after.refreshToken !== before.refreshToken
+    );
   }
 
   private reload(integration: Integration) {
@@ -143,8 +168,7 @@ export class RefreshIntegrationService {
 
   async refresh(
     integration: Integration,
-    cause = '',
-    throwOnFailure = false
+    cause = ''
   ): Promise<false | AuthTokenDetails> {
     if (
       integration.refreshNeeded ||
@@ -162,23 +186,11 @@ export class RefreshIntegrationService {
     const refresh = await this.refreshProcess(
       integration,
       socialProvider,
-      cause,
-      throwOnFailure
+      cause
     );
 
     if (!refresh) {
       return false as const;
-    }
-
-    if (throwOnFailure) {
-      // The user may have reconnected or deleted the channel in the meantime.
-      const latest = await this.reload(integration);
-      if (!latest || latest.deletedAt) {
-        return false as const;
-      }
-      if (latest.token !== integration.token) {
-        return isUsable(latest) && this.savedTokens(latest);
-      }
     }
 
     await this._integrationService.createOrUpdateIntegration(
@@ -186,9 +198,7 @@ export class RefreshIntegrationService {
       !!socialProvider.oneTimeToken,
       integration.organizationId,
       integration.name,
-      // A picture is uploaded again before the tokens are saved, and a failed
-      // upload would lose a refresh token the platform has just replaced.
-      throwOnFailure ? undefined : integration.picture!,
+      integration.picture!,
       'social',
       integration.internalId,
       integration.providerIdentifier,
@@ -232,24 +242,11 @@ export class RefreshIntegrationService {
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
-    cause = '',
-    throwOnFailure = false
+    cause = ''
   ): Promise<AuthTokenDetails | false> {
     const refresh: false | AuthTokenDetails = await socialProvider
       .refreshToken(integration.refreshToken)
-      .catch((err) => {
-        if (!throwOnFailure) {
-          return false;
-        }
-        if (err instanceof RefreshedWithoutProfile) {
-          return err.tokens;
-        }
-        throw err;
-      });
-
-    if (throwOnFailure && refresh && !refresh.accessToken) {
-      throw new Error('The token refresh returned no access token');
-    }
+      .catch((err) => false);
 
     if (!refresh || !refresh.accessToken) {
       await this._integrationService.disconnectChannel(
@@ -261,10 +258,7 @@ export class RefreshIntegrationService {
       return false;
     }
 
-    // For providers that can refresh, reConnect returns the same access token,
-    // so analytics need not risk losing the new tokens on another request.
     if (
-      throwOnFailure ||
       !socialProvider.reConnect ||
       integration.rootInternalId === integration.internalId
     ) {

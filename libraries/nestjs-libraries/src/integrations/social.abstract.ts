@@ -62,6 +62,11 @@ export class BadBody extends ApplicationFailure {
   }
 }
 
+// Not enumerable, so it stays out of the serialized errors that handleErrors
+// searches for known messages.
+const withHttpStatus = <T extends Error>(err: T, value: number): T =>
+  Object.defineProperty(err, 'httpStatus', { value });
+
 export class NotEnoughScopes {
   constructor(
     public message = 'Not enough scopes, when choosing a provider, please add all the scopes'
@@ -230,7 +235,10 @@ export abstract class SocialAbstract {
     if (totalRetries > 2) {
       // Include the platform's actual response body so the failure is
       // diagnosable, instead of an empty '{}'.
-      throw new BadBody(identifier, json, options.body || '{}', message);
+      throw withHttpStatus(
+        new BadBody(identifier, json, options.body || '{}', message),
+        request.status
+      );
     }
 
     const handleError = this.handleErrors(json || '{}', request.status);
@@ -269,19 +277,20 @@ export abstract class SocialAbstract {
         (handleError?.type === 'refresh-token' || !handleError)) ||
       handleError?.type === 'refresh-token'
     ) {
-      throw new RefreshToken(
-        identifier,
-        json,
-        options.body!,
-        handleError?.value
+      throw withHttpStatus(
+        new RefreshToken(identifier, json, options.body!, handleError?.value),
+        request.status
       );
     }
 
-    throw new BadBody(
-      identifier,
-      json,
-      options.body!,
-      handleError?.value || 'Unknown Error'
+    throw withHttpStatus(
+      new BadBody(
+        identifier,
+        json,
+        options.body!,
+        handleError?.value || 'Unknown Error'
+      ),
+      request.status
     );
   }
 
