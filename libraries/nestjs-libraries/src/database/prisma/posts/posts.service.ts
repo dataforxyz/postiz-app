@@ -44,10 +44,17 @@ import {
   organizationId,
   postId as postIdSearchParam,
 } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
-import { AnalyticsData } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
+import {
+  AnalyticsData,
+  PostAnalyticsReport,
+  PostAnalyticsStatus,
+} from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  PostAnalyticsError,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { stripLinks } from '@gitroom/helpers/utils/strip.links';
@@ -214,31 +221,77 @@ export class PostsService {
     postId: string,
     date: number,
     forceRefresh = false,
+    allowedIntegrationIds?: string[]
+  ): Promise<AnalyticsData[] | { missing: true }> {
+    const { analytics, missing } = await this.loadPostAnalytics(
+      orgId,
+      postId,
+      date,
+      forceRefresh,
+      allowedIntegrationIds
+    );
+    return missing ? { missing } : analytics;
+  }
+
+  async getPostAnalyticsReport(
+    orgId: string,
+    postId: string,
+    date: number,
+    allowedIntegrationIds?: string[]
+  ): Promise<PostAnalyticsReport> {
+    const { analytics, status, missingScopes } = await this.loadPostAnalytics(
+      orgId,
+      postId,
+      date,
+      false,
+      allowedIntegrationIds
+    );
+    return { analytics, status, missingScopes };
+  }
+
+  private async loadPostAnalytics(
+    orgId: string,
+    postId: string,
+    date: number,
+    forceRefresh: boolean,
     allowedIntegrationIds?: string[],
     failedToken?: string
-  ): Promise<AnalyticsData[] | { missing: true }> {
+  ): Promise<PostAnalyticsReport & { missing?: true }> {
+    const empty = (
+      status: PostAnalyticsStatus,
+      missingScopes: string[] = []
+    ) => ({ analytics: [] as AnalyticsData[], status, missingScopes });
+
     const post = await this._postRepository.getPostById(postId, orgId);
-    if (!post || !post.releaseId) {
-      return [];
+    // A post outside the token's channels must look the same as a missing one.
+    if (
+      !post ||
+      !isIntegrationAllowed(allowedIntegrationIds, post.integrationId)
+    ) {
+      return empty('unavailable');
     }
 
-    if (!isIntegrationAllowed(allowedIntegrationIds, post.integrationId)) {
-      return [];
+    if (!post.releaseId) {
+      return empty('not_published');
     }
 
+    // Handed to the platform, but we never learned the platform's post ID.
     if (post.releaseId === 'missing') {
-      return { missing: true };
+      return { ...empty('unavailable'), missing: true };
     }
 
     const getIntegration = post.integration;
     if (
       !getIntegration ||
       getIntegration.deletedAt ||
-      getIntegration.disabled ||
       getIntegration.inBetweenSteps ||
       getIntegration.refreshNeeded
     ) {
-      return [];
+      return empty('reconnect_required');
+    }
+
+    if (getIntegration.disabled) {
+      return empty('unavailable');
     }
 
     const integrationProvider = this._integrationManager.getSocialIntegration(
@@ -246,7 +299,7 @@ export class PostsService {
     );
 
     if (!integrationProvider?.postAnalytics) {
-      return [];
+      return empty('unavailable');
     }
 
     const canProactivelyRefresh =
@@ -261,11 +314,15 @@ export class PostsService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration
-      );
+      let data: Awaited<ReturnType<RefreshIntegrationService['refresh']>>;
+      try {
+        data = await this._refreshIntegrationService.refresh(getIntegration);
+      } catch (e) {
+        console.log(e);
+        return empty('unavailable');
+      }
       if (!data) {
-        return [];
+        return empty('reconnect_required');
       }
 
       const { accessToken } = data;
@@ -278,7 +335,7 @@ export class PostsService {
         }
       } else {
         await this._integrationService.disconnectChannel(orgId, getIntegration);
-        return [];
+        return empty('reconnect_required');
       }
     }
 
@@ -304,18 +361,26 @@ export class PostsService {
           ? 1
           : 3600
       );
-      return loadAnalytics;
+      return loadAnalytics?.length
+        ? { analytics: loadAnalytics, status: 'ok', missingScopes: [] }
+        : empty('unavailable');
     } catch (e) {
+      if (e instanceof PostAnalyticsError) {
+        return empty(e.status, e.missingScopes);
+      }
       console.log(e);
-      if (e instanceof RefreshToken && !forceRefresh) {
+      if (e instanceof RefreshToken) {
+        if (forceRefresh) {
+          return empty('reconnect_required');
+        }
         if (integrationProvider.supportsTokenRefresh === false) {
           await this._integrationService.disconnectChannel(
             orgId,
             getIntegration
           );
-          return [];
+          return empty('reconnect_required');
         }
-        return this.checkPostAnalytics(
+        return this.loadPostAnalytics(
           orgId,
           postId,
           date,
@@ -326,7 +391,7 @@ export class PostsService {
       }
     }
 
-    return [];
+    return empty('unavailable');
   }
 
   async getStatistics(orgId: string, id: string, allowedIntegrationIds?: string[]) {

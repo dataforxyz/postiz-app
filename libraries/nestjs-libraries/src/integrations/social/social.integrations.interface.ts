@@ -60,6 +60,20 @@ export interface AnalyticsData {
   label: string;
   data: Array<{ total: string; date: string }>;
   percentageChange: number;
+  average?: boolean;
+}
+
+export type PostAnalyticsStatus =
+  | 'ok'
+  | 'missing_permission'
+  | 'not_published'
+  | 'reconnect_required'
+  | 'unavailable';
+
+export interface PostAnalyticsReport {
+  analytics: AnalyticsData[];
+  status: PostAnalyticsStatus;
+  missingScopes: string[];
 }
 
 

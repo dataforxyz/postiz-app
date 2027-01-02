@@ -862,9 +862,18 @@ export class PublicIntegrationsController {
     @GetOrgFromRequest() org: Organization,
     @Param('postId') postId: string,
     @Query('date') date: string,
+    @Query('includeStatus') includeStatus: string,
     @Req() req: Request
   ) {
     Sentry.metrics.count('public_api-request', 1);
+    if (includeStatus === 'true') {
+      return this._postsService.getPostAnalyticsReport(
+        org.id,
+        postId,
+        +date,
+        getAllowedIntegrationIds(req as any)
+      );
+    }
     return this._postsService.checkPostAnalytics(
       org.id,
       postId,

@@ -8,6 +8,7 @@ import {
 import dayjs from 'dayjs';
 import {
   BadBody,
+  PostAnalyticsError,
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -129,6 +130,15 @@ function canReadTikTokStats(scopes: string[]) {
 
 function canReadTikTokVideos(scopes: string[]) {
   return scopes.includes('video.list');
+}
+
+function isTikTokScopeError(err: unknown) {
+  return (
+    err instanceof BadBody &&
+    /scope_not_authorized|scope_permission_missed/.test(
+      JSON.stringify(err.details ?? [])
+    )
+  );
 }
 
 @Rules(
@@ -1271,7 +1281,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     fromDate: number
   ): Promise<AnalyticsData[]> {
     if (!canReadTikTokVideos(this.scopes)) {
-      return [];
+      throw new PostAnalyticsError('missing_permission', ['video.list']);
     }
 
     const today = dayjs().format('YYYY-MM-DD');
@@ -1281,6 +1291,10 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       const resolvedId = status.postIds[0];
 
       if (!resolvedId) {
+        // Still processing, waiting in the creator's inbox, or failed.
+        if (status.status && status.status !== 'PUBLISH_COMPLETE') {
+          throw new PostAnalyticsError('not_published');
+        }
         return [];
       }
 
@@ -1348,8 +1362,12 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
       return result;
     } catch (err) {
-      console.error('Error fetching TikTok post analytics:', err);
-      return [];
+      // The configured scopes only say what we ask for now. An account connected
+      // before video.list was added is only found out when TikTok rejects it.
+      if (isTikTokScopeError(err)) {
+        throw new PostAnalyticsError('missing_permission', ['video.list']);
+      }
+      throw err;
     }
   }
 

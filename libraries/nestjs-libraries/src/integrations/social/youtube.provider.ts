@@ -6,12 +6,14 @@ import {
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
-import { google, youtube_v3 } from 'googleapis';
+import { google, youtube_v3, youtubeAnalytics_v2 } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library/build/src/auth/oauth2client';
 import axios from 'axios';
 import { YoutubeSettingsDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/youtube.settings.dto';
 import {
   BadBody,
+  PostAnalyticsError,
+  RefreshToken,
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -48,6 +50,33 @@ const clientAndYoutube = () => {
     });
 
   return { client, youtube, oauth2, youtubeAnalytics };
+};
+
+const toPostAnalyticsError = (err: any) => {
+  const status = Number(err?.response?.status ?? err?.status ?? err?.code);
+  const body = JSON.stringify(err?.response?.data ?? {});
+
+  // A Google account without a channel also gets a 401, but a new token won't
+  // fix that.
+  if (status === 401 && !body.includes('youtubeSignupRequired')) {
+    return new RefreshToken(
+      'youtube',
+      body,
+      '',
+      'YouTube rejected the access token'
+    );
+  }
+
+  if (
+    status === 403 &&
+    /insufficientPermissions|ACCESS_TOKEN_SCOPE_INSUFFICIENT/.test(body)
+  ) {
+    return new PostAnalyticsError('missing_permission', [
+      'https://www.googleapis.com/auth/youtube.readonly',
+    ]);
+  }
+
+  return err;
 };
 
 @Rules('YouTube must have on video attachment, it cannot be empty')
@@ -578,7 +607,7 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
     const today = dayjs().format('YYYY-MM-DD');
 
     try {
-      const { client, youtube } = clientAndYoutube();
+      const { client, youtube, youtubeAnalytics } = clientAndYoutube();
       client.setCredentials({ access_token: accessToken });
       const youtubeClient = youtube(client);
 
@@ -629,9 +658,78 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
         });
       }
 
+      result.push(
+        ...(await this.videoWatchMetrics(
+          youtubeAnalytics(client),
+          postId,
+          today
+        ))
+      );
+
       return result;
     } catch (err) {
-      console.error('Error fetching YouTube post analytics:', err);
+      throw toPostAnalyticsError(err);
+    }
+  }
+
+  // Lifetime watch metrics for one video. Google processes these 48-72 hours
+  // late, so anything it has not reported is left out instead of sent as zero.
+  private async videoWatchMetrics(
+    youtubeAnalytics: youtubeAnalytics_v2.Youtubeanalytics,
+    videoId: string,
+    today: string
+  ): Promise<AnalyticsData[]> {
+    try {
+      const { data } = await youtubeAnalytics.reports.query(
+        {
+          ids: 'channel==MINE',
+          // YouTube's founding date. publishedAt would miss views from before
+          // a private or unlisted video was made public.
+          startDate: '2005-02-14',
+          endDate: today,
+          metrics:
+            'views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage',
+          filters: `video==${videoId}`,
+        },
+        // Retries or a stalled body would hold back the statistics we already
+        // have. The SDK's own timeout restarts when the body begins.
+        { signal: AbortSignal.timeout(10000), retry: false }
+      );
+
+      const row = data.rows?.[0];
+      const metric = (name: string) =>
+        row?.[data.columnHeaders?.findIndex((p) => p.name === name) ?? -1];
+
+      // A row without views means no playback has been processed yet.
+      if (!Number(metric('views'))) {
+        return [];
+      }
+
+      return [
+        {
+          label: 'Estimated Minutes Watched',
+          value: metric('estimatedMinutesWatched'),
+        },
+        {
+          label: 'Average View Duration',
+          value: metric('averageViewDuration'),
+        },
+        {
+          label: 'Average View Percentage',
+          value: metric('averageViewPercentage'),
+          average: true,
+        },
+      ]
+        .filter(({ value }) => value !== undefined && value !== null)
+        .map(({ value, ...rest }) => ({
+          ...rest,
+          percentageChange: 0,
+          data: [{ total: String(value), date: today }],
+        }));
+    } catch (err) {
+      // Even on a 401: videos.list just accepted this token, and a failed
+      // refresh would disconnect the channel and lose the statistics we have.
+      console.error('Error fetching YouTube watch metrics:', err);
       return [];
     }
   }
