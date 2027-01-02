@@ -964,6 +964,24 @@ describe('PostsService', () => {
     );
     expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
 
+    // Disconnect (e.g. Meta checkpoint subcode 459) also disconnects directly
+    // instead of being swallowed.
+    integrationService.disconnectChannel.mockClear();
+    const { Disconnect } = await import(
+      '@gitroom/nestjs-libraries/integrations/social.abstract'
+    );
+    postAnalytics.mockRejectedValueOnce(
+      new Disconnect('instagram', '{}', '{}' as any, 'Checkpoint required')
+    );
+    await expect(
+      service.checkPostAnalytics('org-1', 'post-1', 30, false, ['int-1'])
+    ).resolves.toEqual([]);
+    expect(integrationService.disconnectChannel).toHaveBeenCalledWith(
+      'org-1',
+      postRecord.integration,
+      'Checkpoint required'
+    );
+
     // For refreshable providers, if refresh() returns a new token and the retried provider
     // call STILL throws RefreshToken, recursion stops after a single retry.
     const ytAnalytics = jest

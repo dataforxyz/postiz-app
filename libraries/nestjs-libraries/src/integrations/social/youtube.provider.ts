@@ -531,32 +531,13 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   private static readonly YOUTUBE_PROCESSING_WAIT_MS = 10 * 60 * 1000;
 
   // Resolves the total byte size of the media without loading it into memory:
-  // a HEAD request for remote URLs, statSync for local files.
+  // HEAD with ranged-GET fallback for remote URLs, statSync for local files.
   private async youtubeMediaSize(path: string): Promise<number> {
-    if (path.indexOf('http') === 0) {
-      // the media path is user-influenced, keep the SSRF-safe dispatcher that
-      // this.fetch applies to every other outbound request. identity encoding
-      // so content-length matches the bytes a later GET actually streams
-      // (fetch transparently decompresses encoded bodies).
-      setHeartbeatDetails(`youtube: media size ${stripQuery(path)}`);
-      const head = await fetch(path, {
-        method: 'HEAD',
-        headers: { 'accept-encoding': 'identity' },
-        dispatcher: getSsrfSafeDispatcher(),
-      } as any);
-      const length = head.headers.get('content-length');
-      if (!length) {
-        throw new BadBody(
-          this.identifier,
-          '{}',
-          '{}',
-          'Could not determine the video size for the YouTube upload'
-        );
-      }
-      return Number(length);
-    }
-
-    return statSync(this.localMediaPath(path, this.identifier)).size;
+    return this.mediaSize(
+      path,
+      this.identifier,
+      'Could not determine the video size for the YouTube upload'
+    );
   }
 
   // Returns a streaming body for the [start, end] byte range of the media so we

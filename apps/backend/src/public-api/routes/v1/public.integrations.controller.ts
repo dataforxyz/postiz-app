@@ -246,10 +246,10 @@ export class PublicIntegrationsController {
           : rawBody?.posts,
       },
       org.id,
-      rawBody.type === 'draft',
+      rawBody?.type === 'draft',
       getAllowedIntegrationIds(req)
     );
-    body.type = rawBody.type;
+    body.type = rawBody?.type;
 
     try {
       if (
@@ -328,6 +328,7 @@ export class PublicIntegrationsController {
 
       const message =
         err?.response?.message ||
+        err?.response?.msg ||
         err?.message ||
         (typeof err?.getResponse === 'function'
           ? String(err.getResponse())
@@ -1031,7 +1032,7 @@ export class PublicIntegrationsController {
       getAllowedIntegrationIds(req)
     );
 
-    if (!loadIntegration) {
+    if (!loadIntegration || loadIntegration.deletedAt) {
       throw new HttpException({ msg: 'Integration not found' }, 404);
     }
 

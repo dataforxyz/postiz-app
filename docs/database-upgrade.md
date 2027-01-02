@@ -58,6 +58,30 @@ Do not delete rows, run `db push`, reset the database or mark an unverified
 migration applied. Prisma compares the objects it models. Review any
 independently managed triggers, views and extensions separately.
 
+### Known drift from `@mastra/pg@1.12.0` runtime initialization
+
+If the previous `d603417f` deployment ever initialized `@mastra/pg@1.12.0`
+storage (e.g., via agent or MCP storage init), `@mastra/pg` creates 27
+additional `mastra_*` tables and adds columns to `mastra_ai_spans` (such as
+`entityId`) and `mastra_scorers` outside Prisma's `d603417f` schema. In that
+state `database-upgrade-preflight.sh` stops with `Unknown schema` and
+`20261231000000_upstream_schema_upgrade` fails cleanly because those objects
+already exist.
+
+If you hit that exact drift on a backed-up database with all old services and
+workers stopped:
+
+1. Inspect the 27 unmodeled `mastra_*` tables on the restored backup to confirm
+   they contain no data you need to preserve (the previous `pm2-run` script
+   already dropped them on restart via `prisma db push`).
+2. Verify the schema diff against `d603417f`'s `schema.prisma` contains only
+   those known `@mastra/pg@1.12.0` objects, then align the database back to
+   `d603417f`'s schema using a checkout of `d603417f`'s `schema.prisma`
+   (`pnpm exec prisma db push --skip-generate --accept-data-loss --schema <d603417f-schema>`).
+3. Re-run `bash scripts/database-upgrade-preflight.sh` (with `--baseline` only
+   if it reports missing migration history) and confirm it passes before
+   deploying the release migrations below.
+
 ## Deploy and verify
 
 With the checks complete and writers still stopped, run the release migration

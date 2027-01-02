@@ -231,4 +231,32 @@ describe('YoutubeProvider OAuth scopes', () => {
       }
     );
   });
+
+  it('falls back to a ranged GET when HEAD is rejected on a presigned video URL', async () => {
+    const cancel = jest.fn().mockResolvedValue(undefined);
+    const fetchSpy = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        headers: new Headers({ 'content-length': '243' }),
+      } as any)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 206,
+        headers: new Headers({
+          'content-range': 'bytes 0-0/9876543',
+          'content-type': 'video/mp4',
+        }),
+        body: { cancel },
+      } as any);
+
+    await expect(
+      (new YoutubeProvider() as any).youtubeMediaSize(
+        'https://media.example/video.mp4?X-Amz-Signature=abc'
+      )
+    ).resolves.toBe(9876543);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
 });

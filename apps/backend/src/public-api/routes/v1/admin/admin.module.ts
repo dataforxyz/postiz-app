@@ -14,7 +14,7 @@ import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integ
  */
 @Module({
   imports: [],
-  controllers: [AdminController],
+  controllers: process.env.MCP_ONLY ? [] : [AdminController],
   providers: [IntegrationManager],
 })
 export class AdminApiModule implements NestModule {

@@ -520,3 +520,85 @@ it('retains Instagram metrics when optional breakdowns are unavailable', async (
     }),
   ]);
 });
+
+describe('Instagram media URLs', () => {
+  const query = '?versionId=4_z1&X-Amz-Expires=900&X-Amz-Signature=a%2Fb';
+
+  it.each([
+    ['post', 'photo.png', 1, 'image_url'],
+    ['story', 'photo.png', 1, 'image_url'],
+    ['post', 'clip.mp4', 1, 'video_url'],
+    ['story', 'clip.mp4', 1, 'video_url'],
+    ['post', 'clip.mp4', 2, 'video_url'],
+  ] as const)(
+    'sends the whole presigned URL to Meta (%s %s x%i)',
+    async (post_type, file, count, param) => {
+      const path = 'https://media.example.org/' + file + query;
+      const request = jest
+        .spyOn(InstagramProvider.prototype, 'fetch')
+        .mockImplementation(async () =>
+          Response.json({ id: 'x', status_code: 'FINISHED', permalink: 'p' })
+        );
+      await new InstagramProvider().post(
+        'account',
+        'test',
+        [
+          {
+            id: 'local',
+            message: 'Hi',
+            media: Array.from({ length: count }, () => ({
+              type: file.endsWith('mp4') ? 'video' : 'image',
+              path,
+            })),
+            settings: { post_type, collaborators: [] },
+          },
+        ] as Parameters<InstagramProvider['post']>[2],
+        { internalId: 'account' } as Integration
+      );
+      const sent = request.mock.calls
+        .map(([input]) => new URL(String(input)).searchParams)
+        .filter((params) => params.has(param));
+      expect(sent).toHaveLength(count);
+      for (const params of sent) {
+        expect(params.get(param)).toBe(path);
+        expect(params.has('X-Amz-Signature')).toBe(false);
+      }
+    }
+  );
+
+  it('encodes both video_url and cover_url for a Reel with a presigned thumbnail', async () => {
+    const videoPath = 'https://media.example.org/reel.mp4' + query;
+    const coverPath = 'https://media.example.org/cover.jpg' + query;
+    const request = jest
+      .spyOn(InstagramProvider.prototype, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ id: 'x', status_code: 'FINISHED', permalink: 'p' })
+      );
+    await new InstagramProvider().post(
+      'account',
+      'test',
+      [
+        {
+          id: 'local',
+          message: 'Hi',
+          media: [
+            {
+              type: 'video',
+              path: videoPath,
+              thumbnail: coverPath,
+            },
+          ],
+          settings: { post_type: 'post', collaborators: [] },
+        },
+      ] as Parameters<InstagramProvider['post']>[2],
+      { internalId: 'account' } as Integration
+    );
+    const sent = request.mock.calls
+      .map(([input]) => new URL(String(input)).searchParams)
+      .filter((params) => params.has('video_url'));
+    expect(sent).toHaveLength(1);
+    expect(sent[0].get('video_url')).toBe(videoPath);
+    expect(sent[0].get('cover_url')).toBe(coverPath);
+    expect(sent[0].has('X-Amz-Signature')).toBe(false);
+  });
+});

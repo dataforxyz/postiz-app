@@ -26,6 +26,25 @@ import { STRIPE_PROVIDER } from '@gitroom/nestjs-libraries/services/payment/paym
 // Stripe automatically redelivers webhooks for up to three days.
 const webhookRetention = 4 * 86400;
 
+const TRANSIENT_CARD_ERROR_CODES = new Set([
+  'processing_error',
+  'issuer_not_available',
+  'try_again_later',
+  'reenter_transaction',
+]);
+
+const isTransientCardError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const code = 'code' in err ? String(err.code) : '';
+  const declineCode = 'decline_code' in err ? String(err.decline_code) : '';
+  return (
+    TRANSIENT_CARD_ERROR_CODES.has(code) ||
+    TRANSIENT_CARD_ERROR_CODES.has(declineCode)
+  );
+};
+
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || 'sk_nothing', {
   apiVersion: '2026-02-25.clover',
 });
@@ -222,6 +241,20 @@ export class StripeService extends PaymentProviderAbstract {
           { idempotencyKey: `trial-card-confirm-${event.id}` }
         );
         authorizing = false;
+      } else if (
+        paymentIntent.status === 'requires_payment_method' &&
+        !releaseOnly &&
+        method &&
+        isTransientCardError(paymentIntent.last_payment_error)
+      ) {
+        // The previous confirmation attempt failed transiently and left no
+        // hold on the intent. Retry with a fresh confirmation request.
+        authorizing = true;
+        paymentIntent = await stripe.paymentIntents.confirm(paymentIntent.id, {
+          payment_method: method,
+          off_session: true,
+        });
+        authorizing = false;
       }
       if (!knownIntent && paymentIntent.status === 'processing') {
         paymentIntent = await stripe.paymentIntents.retrieve(paymentIntent.id);
@@ -243,12 +276,26 @@ export class StripeService extends PaymentProviderAbstract {
         return true;
       }
 
-      console.error('stripe_card_check_unconfirmed', {
-        stripe_event_id: event.id,
-        stripe_subscription_id: event.data.object.id,
-        stripe_payment_intent_status: paymentIntent.status,
-      });
-      return 'retry' as const;
+      if (
+        !releaseOnly &&
+        (paymentIntent.status === 'requires_payment_method' ||
+          paymentIntent.status === 'requires_action')
+      ) {
+        // The card check already failed or requires customer authentication
+        // that an off-session webhook cannot satisfy. Fall through to cleanup.
+        console.error('stripe_card_check_rejected', {
+          stripe_event_id: event.id,
+          stripe_subscription_id: event.data.object.id,
+          stripe_payment_intent_status: paymentIntent.status,
+        });
+      } else {
+        console.error('stripe_card_check_unconfirmed', {
+          stripe_event_id: event.id,
+          stripe_subscription_id: event.data.object.id,
+          stripe_payment_intent_status: paymentIntent.status,
+        });
+        return 'retry' as const;
+      }
     } catch (err) {
       console.error(
         'stripe_card_check_failed',
@@ -259,25 +306,14 @@ export class StripeService extends PaymentProviderAbstract {
         err
       );
       // Even StripeCardError includes transient issuer and processing errors.
-      // Only an explicit terminal rejection can trigger destructive cleanup.
+      // Only non-transient card rejections trigger destructive cleanup.
       if (
         !authorizing ||
         !err ||
         typeof err !== 'object' ||
         !('type' in err) ||
         err.type !== 'StripeCardError' ||
-        !('code' in err) ||
-        !(
-          err.code === 'expired_card' ||
-          (err.code === 'card_declined' &&
-            'decline_code' in err &&
-            [
-              'lost_card',
-              'stolen_card',
-              'pickup_card',
-              'invalid_account',
-            ].includes(String(err.decline_code)))
-        )
+        isTransientCardError(err)
       ) {
         return 'retry' as const;
       }
@@ -312,17 +348,19 @@ export class StripeService extends PaymentProviderAbstract {
       );
     }
 
-    try {
-      await stripe.paymentMethods.detach(method);
-    } catch (err) {
-      console.error(
-        'stripe_card_check_detach_failed',
-        {
-          stripe_event_id: event.id,
-          stripe_subscription_id: event.data.object.id,
-        },
-        err
-      );
+    if (method) {
+      try {
+        await stripe.paymentMethods.detach(method);
+      } catch (err) {
+        console.error(
+          'stripe_card_check_detach_failed',
+          {
+            stripe_event_id: event.id,
+            stripe_subscription_id: event.data.object.id,
+          },
+          err
+        );
+      }
     }
 
     return false;
@@ -2382,6 +2420,17 @@ export class StripeService extends PaymentProviderAbstract {
         ? Math.floor(lastCharge.amount / 12)
         : lastCharge.amount;
 
+    if (
+      charges.some(
+        (f) => f.id !== lastCharge.id && (f.refunded || f.amount_refunded > 0)
+      )
+    ) {
+      return {
+        eligible: false as const,
+        reason: 'A refund was already issued for this customer',
+      };
+    }
+
     let existingChatbaseRefundId: string | null = null;
     if (lastCharge.refunded || lastCharge.amount_refunded > 0) {
       const existingRefund = (
@@ -2396,7 +2445,7 @@ export class StripeService extends PaymentProviderAbstract {
           refund.amount === amount
       );
 
-      if (!existingRefund) {
+      if (!existingRefund || lastCharge.amount_refunded !== existingRefund.amount) {
         return {
           eligible: false as const,
           reason: 'A refund was already issued for this customer',

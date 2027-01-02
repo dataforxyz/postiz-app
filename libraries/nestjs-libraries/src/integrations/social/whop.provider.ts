@@ -256,28 +256,9 @@ export class WhopProvider extends SocialAbstract implements SocialProvider {
     const attachments: { id: string }[] = [];
 
     for (const item of media) {
-      // The size comes from a HEAD request; the PUT below streams the bytes
-      // so the file is never buffered in memory (it used to stay resident
-      // through the whole ~9 minute status poll).
-      const headResponse = await fetch(item.path, {
-        method: 'HEAD',
-        // identity encoding so content-length matches the bytes the GET streams
-        headers: { 'accept-encoding': 'identity' },
-        // @ts-ignore - undici-only option; blocks SSRF to internal IPs
-        dispatcher: getSsrfSafeDispatcher(),
-      });
-      const contentLength = Number(
-        headResponse.headers.get('content-length') || 0
-      );
-      if (!headResponse.ok || !contentLength) {
-        // A permanent condition - fail fast instead of letting Temporal retry
-        throw new BadBody(
-          this.identifier,
-          '{}',
-          '{}',
-          'Could not determine the media size for upload'
-        );
-      }
+      // The size comes from HEAD (with a ranged-GET fallback for presigned
+      // GET-only URLs); the PUT below streams the bytes without buffering.
+      const contentLength = await this.mediaSize(item.path, this.identifier);
       const fileName = item.path.split('/').pop() || 'file';
 
       const createFileResponse = await (

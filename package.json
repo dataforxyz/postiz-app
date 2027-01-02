@@ -15,7 +15,7 @@
     "dev-backend": "pnpm run --filter ./apps/backend --filter ./apps/frontend --parallel dev",
     "pm2": "pnpm run pm2-run",
     "publish-sdk": "pnpm run --filter ./apps/sdk publish",
-    "pm2-run": "sh ./apps/orchestrator/start-pm2.sh --check && pnpm run prisma-migrate-deploy && (pm2 delete all || true) && pnpm run --parallel pm2 && pm2 logs",
+    "pm2-run": "sh ./apps/orchestrator/start-pm2.sh --check && (pm2 delete all || true) && pnpm run prisma-migrate-deploy && pnpm run --parallel pm2 && pm2 logs",
     "dev:stripe": "pnpm dlx concurrently \"stripe listen --forward-to localhost:3000/stripe\" \"pnpm run dev\"",
     "build": "pnpm -r --workspace-concurrency=1 --filter ./apps/frontend --filter ./apps/backend --filter ./apps/orchestrator run build",
     "build:backend": "rm -rf apps/backend/dist && pnpm --filter ./apps/backend run build",

@@ -683,6 +683,78 @@ describe('Stripe trial card checks', () => {
     expect(stripe.paymentMethods.detach).toHaveBeenCalledWith('current');
     expect(subscription.createOrUpdateSubscription).not.toHaveBeenCalled();
   });
+
+  it.each([
+    { code: 'card_declined', decline_code: 'generic_decline' },
+    { code: 'card_declined', decline_code: 'insufficient_funds' },
+    { code: 'card_declined', decline_code: 'do_not_honor' },
+    { code: 'authentication_required' },
+  ])(
+    'cancels the trial on ordinary card rejection %j instead of retrying forever',
+    async (details) => {
+      stripe.paymentIntents.confirm.mockRejectedValueOnce({
+        type: 'StripeCardError',
+        ...details,
+      });
+      await expect(service.processWebhook(event)).resolves.toEqual({
+        ok: false,
+      });
+      expect(stripe.subscriptions.cancel).toHaveBeenCalledWith('sub');
+      expect(stripe.paymentMethods.detach).toHaveBeenCalledWith('current');
+      expect(subscription.createOrUpdateSubscription).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['requires_payment_method', 'requires_action'] as const)(
+    'cancels the trial when a resumed intent is already in %s',
+    async (status) => {
+      stripe.paymentIntents.confirm.mockRejectedValueOnce(new Error('timeout'));
+      await expect(service.processWebhook(event)).resolves.toMatchObject({
+        retry: true,
+      });
+      stripe.paymentIntents.retrieve.mockResolvedValueOnce({
+        id: 'pi',
+        status,
+        last_payment_error: {
+          code: 'card_declined',
+          decline_code: 'generic_decline',
+        },
+      });
+      await expect(service.processWebhook(event)).resolves.toEqual({
+        ok: false,
+      });
+      expect(stripe.subscriptions.cancel).toHaveBeenCalledWith('sub');
+      expect(stripe.paymentMethods.detach).toHaveBeenCalledWith('current');
+      expect(subscription.createOrUpdateSubscription).not.toHaveBeenCalled();
+    }
+  );
+
+  it('re-confirms a resumed intent after a transient issuer error and succeeds', async () => {
+    stripe.paymentIntents.confirm
+      .mockRejectedValueOnce({
+        type: 'StripeCardError',
+        code: 'processing_error',
+      })
+      .mockResolvedValueOnce({ id: 'pi', status: 'requires_capture' });
+    await expect(service.processWebhook(event)).resolves.toMatchObject({
+      retry: true,
+    });
+    stripe.paymentIntents.retrieve.mockResolvedValueOnce({
+      id: 'pi',
+      status: 'requires_payment_method',
+      last_payment_error: { code: 'processing_error' },
+    });
+    await expect(service.processWebhook(event)).resolves.toEqual({ ok: true });
+    expect(stripe.paymentIntents.confirm).toHaveBeenCalledTimes(2);
+    expect(stripe.paymentIntents.confirm).toHaveBeenLastCalledWith('pi', {
+      payment_method: 'current',
+      off_session: true,
+    });
+    expect(stripe.paymentIntents.cancel).toHaveBeenCalledWith('pi', {
+      idempotencyKey: 'trial-card-release-evt_trial',
+    });
+    expect(subscription.createOrUpdateSubscription).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('Chatbase refund retries', () => {
@@ -791,5 +863,41 @@ describe('Chatbase refund retries', () => {
       refunded: false,
     });
     expect(stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it('rejects a repeat refund when an earlier charge was already refunded', async () => {
+    stripe.charges.list.mockResolvedValue({
+      data: [
+        charge,
+        {
+          ...charge,
+          id: 'earlier_charge',
+          payment_intent: 'earlier_payment',
+          refunded: true,
+          amount_refunded: 1000,
+        },
+      ],
+    });
+    await expect(service.chatbaseRefund('org')).resolves.toMatchObject({
+      refunded: false,
+      reason: 'A refund was already issued for this customer',
+    });
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
+  });
+
+  it('rejects when lastCharge also has an additional non-chatbase partial refund', async () => {
+    stripe.charges.list.mockResolvedValue({
+      data: [{ ...charge, amount_refunded: 1500 }],
+    });
+    stripe.refunds.list.mockResolvedValue({
+      data: [{ id: 'refund', amount: 1000, metadata }],
+    });
+    await expect(service.chatbaseRefund('org')).resolves.toMatchObject({
+      refunded: false,
+      reason: 'A refund was already issued for this customer',
+    });
+    expect(stripe.refunds.create).not.toHaveBeenCalled();
+    expect(stripe.subscriptions.cancel).not.toHaveBeenCalled();
   });
 });

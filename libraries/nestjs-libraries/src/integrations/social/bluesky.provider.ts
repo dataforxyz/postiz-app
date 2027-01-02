@@ -11,6 +11,7 @@ import { makeSecureId } from '@gitroom/nestjs-libraries/services/make.secure.id'
 import { setHeartbeatDetails } from '@gitroom/nestjs-libraries/temporal/temporal.heartbeat';
 import {
   BadBody,
+  probeRemoteMediaMetadata,
   RefreshToken,
   SocialAbstract,
   ValidityMedia,
@@ -88,25 +89,15 @@ async function startVideoUpload(
     exp: Date.now() / 1000 + 60 * 30, // 30 minutes
   });
 
-  // The video is never buffered in memory: the size comes from a HEAD request
-  // and the bytes are streamed straight from the source into the upload.
+  // The video is never buffered in memory: the size comes from HEAD (or a
+  // ranged GET fallback for presigned GET-only URLs) and the bytes are streamed
+  // straight from the source into the upload.
   setHeartbeatDetails('bluesky: video size');
-  const headResponse = await fetch(videoPath, {
-    method: 'HEAD',
-    // identity encoding so content-length matches the bytes the GET streams
-    headers: { 'accept-encoding': 'identity' },
-    // @ts-ignore - undici-only option; blocks SSRF to internal IPs
-    dispatcher: getSsrfSafeDispatcher(),
-  });
-  const videoSize = Number(headResponse.headers.get('content-length') || 0);
-  if (!headResponse.ok || !videoSize) {
-    throw new BadBody(
-      'bluesky',
-      '{}',
-      {} as any,
-      'Could not determine the video size for Bluesky upload'
-    );
-  }
+  const { size: videoSize } = await probeRemoteMediaMetadata(
+    videoPath,
+    'bluesky',
+    'Could not determine the video size for Bluesky upload'
+  );
 
   setHeartbeatDetails('bluesky: read video');
   const videoResponse = await fetch(videoPath, {

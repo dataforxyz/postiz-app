@@ -853,31 +853,9 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
 
   private async tiktokMediaSize(path: string): Promise<number> {
     const source = this.localUploadPath(path) || path;
-    try {
-      return await this.mediaSize(source, 'tiktok-error-upload');
-    } catch (err) {
-      if (!(err instanceof BadBody) || !source.startsWith('http')) {
-        throw err;
-      }
-    }
-
-    // A signed GET can be valid even if the object store rejected HEAD.
-    // Read only the size from the range metadata and release the response.
-    const probe = await fetch(source, {
-      headers: { Range: 'bytes=0-0', 'accept-encoding': 'identity' },
-      dispatcher: getSsrfSafeDispatcher(),
-    } as any);
-    const contentRange = probe.headers.get('content-range') || '';
-    const size = Number(contentRange.match(/^bytes 0-0\/(\d+)$/i)?.[1]);
-    await probe.body?.cancel().catch(() => {});
-    if (probe.status === 206 && Number.isSafeInteger(size) && size > 0) {
-      return size;
-    }
-
-    throw new BadBody(
+    return this.mediaSize(
+      source,
       'tiktok-error-upload',
-      '{}',
-      Buffer.from('{}'),
       'Could not determine the video size for TikTok upload'
     );
   }

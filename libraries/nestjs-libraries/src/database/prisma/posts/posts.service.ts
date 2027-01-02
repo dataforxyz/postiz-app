@@ -59,7 +59,10 @@ import {
   fetchLinkPreview,
   LinkPreview,
 } from '@gitroom/nestjs-libraries/openai/extract.content.service';
-import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  Disconnect,
+  RefreshToken,
+} from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { firstLink, stripLinks } from '@gitroom/helpers/utils/strip.links';
@@ -236,11 +239,20 @@ export class PostsService {
       );
     } catch (e) {
       console.log(e);
+      if (e instanceof Disconnect) {
+        await this._integrationService.disconnectChannel(
+          orgId,
+          getIntegration,
+          ...(e.message ? [e.message] : [])
+        );
+        return [];
+      }
       if (e instanceof RefreshToken && !forceRefresh) {
         if (integrationProvider.supportsTokenRefresh === false) {
           await this._integrationService.disconnectChannel(
             orgId,
-            getIntegration
+            getIntegration,
+            ...(e.message ? [e.message] : [])
           );
           return [];
         }
@@ -454,6 +466,14 @@ export class PostsService {
       return { releaseURL, pending, unavailable };
     } catch (e) {
       console.log(e);
+      if (e instanceof Disconnect) {
+        await this._integrationService.disconnectChannel(
+          orgId,
+          getIntegration,
+          ...(e.message ? [e.message] : [])
+        );
+        return { releaseURL: post.releaseURL, reconnect: true };
+      }
       if (e instanceof RefreshToken && !forceRefresh) {
         return this.getReleaseURL(orgId, postId, true, e.message);
       }
@@ -579,11 +599,20 @@ export class PostsService {
       );
       return loadAnalytics;
     } catch (e) {
+      if (e instanceof Disconnect) {
+        await this._integrationService.disconnectChannel(
+          orgId,
+          getIntegration,
+          ...(e.message ? [e.message] : [])
+        );
+        return [];
+      }
       if (e instanceof RefreshToken && !forceRefresh) {
         if (integrationProvider.supportsTokenRefresh === false) {
           await this._integrationService.disconnectChannel(
             orgId,
-            getIntegration
+            getIntegration,
+            ...(e.message ? [e.message] : [])
           );
           return [];
         }

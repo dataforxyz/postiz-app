@@ -40,6 +40,52 @@ export const stripQuery = (url: string) => {
   }
 };
 
+export async function probeRemoteMediaMetadata(
+  path: string,
+  identifier = '',
+  errorMessage = 'Could not determine the media size for upload'
+): Promise<{ size: number; contentType: string | null }> {
+  // The media path is user-influenced, so keep the SSRF-safe dispatcher that
+  // this.fetch applies to every other outbound request. Use identity encoding
+  // so content-length matches the bytes a later GET actually streams.
+  setHeartbeatDetails(`media size ${stripQuery(path)}`);
+  const head = await fetch(path, {
+    method: 'HEAD',
+    headers: { 'accept-encoding': 'identity' },
+    dispatcher: getSsrfSafeDispatcher(),
+  } as any);
+  const headLength = Number(head.headers.get('content-length'));
+  if (head.ok && Number.isSafeInteger(headLength) && headLength > 0) {
+    return {
+      size: headLength,
+      contentType: head.headers.get('content-type'),
+    };
+  }
+
+  // Presigned S3/R2 GET URLs often reject HEAD (e.g. 403/405). Fall back to a
+  // single-byte ranged GET to read the total size and content-type, then cancel
+  // the body stream immediately so the media is never buffered in memory.
+  const probe = await fetch(path, {
+    headers: { Range: 'bytes=0-0', 'accept-encoding': 'identity' },
+    dispatcher: getSsrfSafeDispatcher(),
+  } as any);
+  const contentType = probe.headers.get('content-type');
+  const contentRange = probe.headers.get('content-range') || '';
+  const rangeSize = Number(contentRange.match(/^bytes\s+0-0\/(\d+)$/i)?.[1]);
+  await probe.body?.cancel().catch(() => {});
+
+  if (probe.status === 206 && Number.isSafeInteger(rangeSize) && rangeSize > 0) {
+    return { size: rangeSize, contentType };
+  }
+
+  throw new BadBody(
+    identifier,
+    '{}',
+    Buffer.from('{}'),
+    errorMessage
+  );
+}
+
 export type ValidityMedia = {
   path: string;
   thumbnail?: string;
@@ -401,35 +447,31 @@ export abstract class SocialAbstract {
     }
   }
 
-  // Resolves the total byte size of the media without loading it into memory:
-  // a HEAD request for remote URLs, statSync for local files.
-  protected async mediaSize(path: string, identifier = ''): Promise<number> {
+  // Resolves the total byte size (and remote content-type when available)
+  // without loading the media into memory: HEAD with a ranged-GET fallback for
+  // remote URLs (presigned GET URLs often reject HEAD), statSync for local files.
+  protected async mediaMetadata(
+    path: string,
+    identifier = '',
+    errorMessage = 'Could not determine the media size for upload'
+  ): Promise<{ size: number; contentType: string | null }> {
     if (path.indexOf('http') === 0) {
-      // the media path is user-influenced, keep the SSRF-safe dispatcher that
-      // this.fetch applies to every other outbound request. identity encoding
-      // so content-length matches the bytes a later GET actually streams
-      // (fetch transparently decompresses encoded bodies).
-      setHeartbeatDetails(`media size ${stripQuery(path)}`);
-      const head = await fetch(path, {
-        method: 'HEAD',
-        headers: { 'accept-encoding': 'identity' },
-        dispatcher: getSsrfSafeDispatcher(),
-      } as any);
-      const length = Number(head.headers.get('content-length'));
-      // A failed HEAD can still carry a content-length (of the error body),
-      // and a zero/NaN size would poison chunk-count math downstream.
-      if (!head.ok || !Number.isFinite(length) || length <= 0) {
-        throw new BadBody(
-          identifier,
-          '{}',
-          Buffer.from('{}'),
-          'Could not determine the media size for upload'
-        );
-      }
-      return length;
+      return probeRemoteMediaMetadata(path, identifier, errorMessage);
     }
 
-    return statSync(this.localMediaPath(path, identifier)).size;
+    return {
+      size: statSync(this.localMediaPath(path, identifier)).size,
+      contentType: null,
+    };
+  }
+
+  protected async mediaSize(
+    path: string,
+    identifier = '',
+    errorMessage = 'Could not determine the media size for upload'
+  ): Promise<number> {
+    const { size } = await this.mediaMetadata(path, identifier, errorMessage);
+    return size;
   }
 
   // First-party uploads may be public URLs even when the worker shares the

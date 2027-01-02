@@ -799,4 +799,51 @@ describe('PublicIntegrationsController', () => {
     expect(() => controller.getClipping(org, '1')).toThrow(disabled);
     expect(() => controller.startClipping(org, {} as any)).toThrow(disabled);
   });
+
+  it('rejects soft-deleted channels on integration-settings', async () => {
+    integrationService.getIntegrationById.mockResolvedValueOnce({
+      id: 'deleted-int',
+      providerIdentifier: 'x',
+      deletedAt: new Date(),
+    });
+    await expect(
+      controller.getIntegrationSettings(
+        { id: 'org' } as any,
+        'deleted-int',
+        { headers: {} } as any
+      )
+    ).rejects.toMatchObject({
+      status: 404,
+      response: { msg: 'Integration not found' },
+    });
+  });
+
+  it('preserves HttpException msg details in createPost errors', async () => {
+    process.env.RESTRICT_UPLOAD_DOMAINS = 'uploads.example.com';
+    postsService.mapTypeToPost.mockResolvedValueOnce({
+      type: 'now',
+      posts: [
+        {
+          integration: { id: 'int-1' },
+          value: [{ image: [{ path: 'https://other.example/a.png' }] }],
+        },
+      ],
+    });
+    try {
+      await expect(
+        controller.createPost(
+          { id: 'org' } as any,
+          { type: 'now', posts: [] },
+          { headers: {} } as any
+        )
+      ).rejects.toMatchObject({
+        status: 400,
+        response: expect.objectContaining({
+          msg: expect.stringContaining('uploads.example.com'),
+        }),
+      });
+    } finally {
+      delete process.env.RESTRICT_UPLOAD_DOMAINS;
+    }
+  });
 });

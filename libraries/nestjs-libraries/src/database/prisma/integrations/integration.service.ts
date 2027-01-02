@@ -20,6 +20,7 @@ import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { automationsEnabled } from '@gitroom/helpers/utils/automations.enabled';
 import {
+  Disconnect,
   NotEnoughScopes,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
@@ -1269,6 +1270,10 @@ export class IntegrationService {
       );
       return analytics;
     } catch (e) {
+      if (e instanceof Disconnect) {
+        await this.disconnectChannel(org.id, getIntegration, e.message);
+        return [];
+      }
       if (e instanceof RefreshToken && !forceRefresh) {
         if (integrationProvider.supportsTokenRefresh === false) {
           await this.disconnectChannel(org.id, getIntegration, e.message);

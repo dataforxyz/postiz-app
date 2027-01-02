@@ -527,7 +527,12 @@ export class NoAuthIntegrationsController {
           // @ts-ignore — undici option, not in lib.dom fetch types
           dispatcher: getSsrfSafeDispatcher(),
         });
-      } catch (err) {}
+      } catch (err) {
+        console.error('juston_connect_callback_failed', {
+          state: body.state,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
 
       await ioRedis.del(`webhookUrl:${body.state}`);
       await ioRedis.del(`webhookEventId:${body.state}`);

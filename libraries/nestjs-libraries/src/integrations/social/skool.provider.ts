@@ -233,29 +233,11 @@ export class SkoolProvider extends SocialAbstract implements SocialProvider {
     const fileIds: string[] = [];
 
     for (const item of media) {
-      // Size and type come from a HEAD request; the PUT below streams the
-      // bytes so the file is never buffered in memory.
-      const headResponse = await fetch(item.path, {
-        method: 'HEAD',
-        // identity encoding so content-length matches the bytes the GET streams
-        headers: { 'accept-encoding': 'identity' },
-        // @ts-ignore - undici-only option; blocks SSRF to internal IPs
-        dispatcher: getSsrfSafeDispatcher(),
-      });
-      const contentType =
-        headResponse.headers.get('content-type') || 'application/octet-stream';
-      const contentLength = Number(
-        headResponse.headers.get('content-length') || 0
-      );
-      if (!headResponse.ok || !contentLength) {
-        // A permanent condition - fail fast instead of letting Temporal retry
-        throw new BadBody(
-          this.identifier,
-          '{}',
-          '{}',
-          'Could not determine the media size for upload'
-        );
-      }
+      // Size and type come from HEAD (with a ranged-GET fallback for presigned
+      // GET-only URLs); the PUT below streams the bytes without buffering.
+      const { size: contentLength, contentType: probedType } =
+        await this.mediaMetadata(item.path, this.identifier);
+      const contentType = probedType || 'application/octet-stream';
       const fileName = item.path.split('/').pop() || 'file';
 
       const createFileResponse = await (
