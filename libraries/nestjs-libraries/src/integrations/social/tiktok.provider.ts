@@ -149,9 +149,10 @@ function isTikTokScopeError(err: unknown) {
 // means using a dead token.
 const DEFAULT_TOKEN_LIFETIME = 2 * 60 * 60;
 
+// Anything outside a minute to a year is not a believable answer.
 const tokenLifetime = (expiresIn: unknown) => {
   const seconds = Math.floor(Number(expiresIn));
-  return seconds > 0 && Number.isFinite(seconds)
+  return seconds >= 60 && seconds <= 365 * 24 * 60 * 60
     ? seconds
     : DEFAULT_TOKEN_LIFETIME;
 };

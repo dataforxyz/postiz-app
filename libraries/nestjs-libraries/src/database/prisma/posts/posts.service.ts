@@ -161,9 +161,9 @@ export class PostsService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration
-      );
+      const data = await this._refreshIntegrationService
+        .refreshForAnalytics(getIntegration)
+        .catch((): false => false);
       if (!data) {
         return [];
       }

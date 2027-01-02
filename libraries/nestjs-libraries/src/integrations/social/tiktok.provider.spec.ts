@@ -212,6 +212,8 @@ describe('TiktokProvider OAuth scopes', () => {
     [0, 7200],
     [-5, 7200],
     ['soon', 7200],
+    [true, 7200],
+    [1e20, 7200],
   ])(
     'turns an expires_in of %p into a token lifetime of %i seconds',
     async (expires_in, lifetime) => {

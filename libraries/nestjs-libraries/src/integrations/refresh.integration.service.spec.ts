@@ -91,6 +91,70 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       }
     });
 
+    it('createOrUpdateIntegration gives the tokens of another admin only to their own pages', async () => {
+      const rows = [
+        { id: 'a', internalId: 'page-a', rootInternalId: 'alice', token: 'A' },
+        { id: 'b', internalId: 'page-b', rootInternalId: 'alice', token: 'A' },
+        { id: 'c', internalId: 'page-c', rootInternalId: 'bob', token: 'old' },
+      ];
+      const byPage = (internalId: string) =>
+        rows.find((row) => row.internalId === internalId)!;
+      const repository = new IntegrationRepository(
+        {
+          model: {
+            integration: {
+              upsert: async ({ where, update }: any) =>
+                Object.assign(
+                  byPage(where.organizationId_internalId.internalId),
+                  update
+                ),
+              findFirst: async ({ where }: any) => byPage(where.internalId),
+              updateMany: async ({ where, data }: any) =>
+                rows
+                  .filter(
+                    (row) =>
+                      row.id !== where.id.not &&
+                      row.rootInternalId === where.rootInternalId
+                  )
+                  .forEach((row) => Object.assign(row, data)),
+            },
+          },
+        } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+      const reconnect = (page: string, token: string, login: string) =>
+        repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          page,
+          'linkedin-page',
+          token,
+          `refresh-${token}`,
+          3600,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          login
+        );
+      const tokens = () => rows.map(({ token }) => token);
+
+      await reconnect('page-b', 'A2', 'alice');
+      expect(tokens()).toEqual(['A2', 'A2', 'old']);
+
+      await reconnect('page-a', 'B', 'bob');
+      expect(tokens()).toEqual(['B', 'A2', 'B']);
+    });
+
     it('saveRefreshedTokens only replaces the old tokens and keeps the reconnect step', async () => {
       const updateMany = jest.fn().mockResolvedValue({ count: 1 });
       const repository = new IntegrationRepository(

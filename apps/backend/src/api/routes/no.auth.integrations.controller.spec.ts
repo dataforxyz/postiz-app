@@ -66,7 +66,8 @@ describe('Reconnecting a channel that was chosen from a list of pages', () => {
     });
     const [, , , name, , , internalId, , token, refreshToken, expiresIn] =
       createOrUpdateIntegration.mock.lastCall;
-    return { name, internalId, token, refreshToken, expiresIn };
+    const login = createOrUpdateIntegration.mock.lastCall[16];
+    return { name, internalId, token, refreshToken, expiresIn, login };
   };
 
   beforeEach(() => {
@@ -92,6 +93,7 @@ describe('Reconnecting a channel that was chosen from a list of pages', () => {
         token: 'page-access',
         refreshToken: 'new-refresh',
         expiresIn: 3599,
+        login: 'user-1',
       });
       expect(provider.reConnect).toHaveBeenCalledWith(
         'user-1',

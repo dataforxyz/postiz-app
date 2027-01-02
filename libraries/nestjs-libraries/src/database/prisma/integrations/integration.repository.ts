@@ -241,7 +241,8 @@ export class IntegrationRepository {
     isBetweenSteps = false,
     refresh?: string,
     timezone?: number,
-    customInstanceDetails?: string
+    customInstanceDetails?: string,
+    rootInternalId?: string
   ) {
     const postTimes = timezone
       ? {
@@ -288,6 +289,9 @@ export class IntegrationRepository {
           ? { additionalSettings: JSON.stringify(additionalSettings) }
           : {}),
         ...(customInstanceDetails ? { customInstanceDetails } : {}),
+        // Another admin may reconnect a page. Its tokens then belong to their
+        // login and must not reach the other pages of the previous one.
+        ...(rootInternalId ? { rootInternalId } : {}),
         type: type as any,
         ...(!refresh
           ? {

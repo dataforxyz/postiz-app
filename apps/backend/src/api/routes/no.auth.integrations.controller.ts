@@ -99,6 +99,7 @@ export class NoAuthIntegrationsController {
       await ioRedis.del(`redirect:${body.state}`);
     }
 
+    let reconnectedBy: string | undefined;
     const {
       error,
       accessToken,
@@ -142,6 +143,7 @@ export class NoAuthIntegrationsController {
               auth.accessToken
             );
             // reConnect only looks up the page, so these come from the login.
+            reconnectedBy = String(auth.id);
             return res({
               ...newAuth,
               refreshToken: auth.refreshToken,
@@ -262,7 +264,8 @@ export class NoAuthIntegrationsController {
           ? AuthService.fixedEncryption(
               Buffer.from(body.code, 'base64').toString()
             )
-          : undefined
+          : undefined,
+        reconnectedBy
       );
 
     this._refreshIntegrationService
