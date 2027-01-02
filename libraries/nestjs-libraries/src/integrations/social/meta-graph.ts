@@ -9,6 +9,7 @@ export interface MetaGraphErrorPayload {
   error_subcode?: number;
   message?: string;
   type?: string;
+  is_transient?: boolean;
 }
 
 export function parseMetaGraphError(

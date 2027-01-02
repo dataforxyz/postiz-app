@@ -31,6 +31,7 @@ module.exports = {
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/organizations/admin.repository.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/integrations/postiz-auth-contract.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/integrations/refresh.integration.service.spec.ts',
+    '<rootDir>/libraries/nestjs-libraries/src/integrations/token.refresh.errors.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/integrations/social/meta-graph.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/integrations/social/tiktok.provider.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/integrations/social/youtube.provider.spec.ts',

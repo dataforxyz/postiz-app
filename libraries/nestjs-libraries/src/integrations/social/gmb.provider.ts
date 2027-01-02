@@ -13,6 +13,7 @@ import {
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import * as process from 'node:process';
+import { throwGoogleRefreshError } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
 import { GmbSettingsDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/gmb.settings.dto';
@@ -136,7 +137,9 @@ export class GmbProvider extends SocialAbstract implements SocialProvider {
   async refreshToken(refresh_token: string): Promise<AuthTokenDetails> {
     const { client, oauth2 } = clientAndGmb();
     client.setCredentials({ refresh_token });
-    const { credentials } = await client.refreshAccessToken();
+    const { credentials } = await client
+      .refreshAccessToken()
+      .catch(throwGoogleRefreshError);
     const user = oauth2(client);
     const expiryDate = new Date(credentials.expiry_date!);
     const unixTimestamp =

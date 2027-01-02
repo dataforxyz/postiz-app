@@ -5,6 +5,10 @@ import {
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
+import {
+  readRefreshedTokens,
+  RefreshedWithoutProfile,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import {
   SocialAbstract,
@@ -75,32 +79,47 @@ export class InstagramStandaloneProvider
   }
 
   async refreshToken(refresh_token: string): Promise<AuthTokenDetails> {
-    const { access_token } = await (
+    const { access_token } = await readRefreshedTokens(
       await fetch(
         `https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${refresh_token}`
       )
-    ).json();
+    );
 
-    const {
-      user_id,
-      name,
-      username,
-      profile_picture_url = '',
-    } = await (
-      await fetch(
-        `https://graph.instagram.com/${META_GRAPH_VERSION}/me?fields=user_id,username,name,profile_picture_url&access_token=${access_token}`
-      )
-    ).json();
-
-    return {
-      id: user_id,
-      name,
+    const tokens = {
       accessToken: access_token,
       refreshToken: access_token,
       expiresIn: dayjs().add(58, 'days').unix() - dayjs().unix(),
-      picture: profile_picture_url || '',
-      username,
     };
+
+    try {
+      const {
+        user_id,
+        name,
+        username,
+        profile_picture_url = '',
+      } = await (
+        await fetch(
+          `https://graph.instagram.com/${META_GRAPH_VERSION}/me?fields=user_id,username,name,profile_picture_url&access_token=${access_token}`
+        )
+      ).json();
+
+      return {
+        ...tokens,
+        id: user_id,
+        name,
+        picture: profile_picture_url || '',
+        username,
+      };
+    } catch (err) {
+      // The new access token is also the one used for the next refresh.
+      throw new RefreshedWithoutProfile({
+        ...tokens,
+        id: '',
+        name: '',
+        picture: '',
+        username: '',
+      });
+    }
   }
 
   async generateAuthUrl() {

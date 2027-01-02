@@ -9,6 +9,7 @@ import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
+  AuthTokenDetails,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration, Organization } from '@prisma/client';
@@ -17,6 +18,7 @@ import dayjs from 'dayjs';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { isTemporaryAnswer } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
@@ -192,6 +194,18 @@ export class IntegrationService {
     } catch (e) {
       return false;
     }
+  }
+
+  saveRefreshedTokens(
+    integration: Integration,
+    oneTimeToken: boolean,
+    tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
+  ) {
+    return this._integrationRepository.saveRefreshedTokens(
+      integration,
+      oneTimeToken,
+      tokens
+    );
   }
 
   async disconnectChannel(
@@ -390,6 +404,11 @@ export class IntegrationService {
       getIntegration.providerIdentifier
     );
 
+    // Don't refresh, and maybe disconnect, a channel that has nothing to read.
+    if (!integrationProvider?.analytics) {
+      return [];
+    }
+
     const canProactivelyRefresh =
       integrationProvider.supportsTokenRefresh !== false;
     const tokenAlreadyRotated =
@@ -402,9 +421,15 @@ export class IntegrationService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration
-      );
+      let data: false | AuthTokenDetails;
+      try {
+        data = await this._refreshIntegrationService.refreshForAnalytics(
+          getIntegration
+        );
+      } catch (e) {
+        console.log(e);
+        return [];
+      }
       if (!data) {
         return [];
       }
@@ -447,7 +472,11 @@ export class IntegrationService {
         );
         return loadAnalytics;
       } catch (e) {
-        if (e instanceof RefreshToken && !forceRefresh) {
+        if (
+          e instanceof RefreshToken &&
+          !isTemporaryAnswer(e) &&
+          !forceRefresh
+        ) {
           if (integrationProvider.supportsTokenRefresh === false) {
             await this.disconnectChannel(org.id, getIntegration);
             return [];

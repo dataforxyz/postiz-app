@@ -6,6 +6,7 @@ import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
+import type { AuthTokenDetails } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 
 @Injectable()
 export class IntegrationRepository {
@@ -336,6 +337,38 @@ export class IntegrationRepository {
     }
 
     return upsert;
+  }
+
+  /**
+   * Replaces the tokens only where the old ones are still stored, so it never
+   * overwrites a reconnected channel. It keeps a deleted channel deleted and
+   * leaves a disabled or half-connected one as it is. With one-time tokens,
+   * every channel behind the same login gets the new ones.
+   */
+  saveRefreshedTokens(
+    integration: Integration,
+    oneTimeToken: boolean,
+    tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
+  ) {
+    const { accessToken, refreshToken, expiresIn } = tokens;
+    return this._integration.model.integration.updateMany({
+      where: {
+        ...(oneTimeToken && integration.rootInternalId
+          ? { rootInternalId: integration.rootInternalId }
+          : { id: integration.id }),
+        token: integration.token,
+        refreshToken: integration.refreshToken,
+        deletedAt: null,
+      },
+      data: {
+        token: accessToken,
+        // Without a new one, the old one is still valid.
+        ...(refreshToken ? { refreshToken } : {}),
+        tokenExpiration: new Date(Date.now() + (expiresIn || 999999999) * 1000),
+        // It was only set because the tokens replaced here stopped working.
+        refreshNeeded: false,
+      },
+    });
   }
 
   needsToBeRefreshed() {
