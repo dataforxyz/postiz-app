@@ -103,6 +103,15 @@ describe('Reconnecting a channel that was chosen from a list of pages', () => {
     }
   );
 
+  it('refuses a login the platform did not identify', async () => {
+    provider.authenticate.mockResolvedValue({ ...login, id: undefined });
+    await expect(connect()).rejects.toMatchObject({
+      message: 'Authentication failed',
+    });
+    expect(provider.reConnect).not.toHaveBeenCalled();
+    expect(createOrUpdateIntegration).not.toHaveBeenCalled();
+  });
+
   it('does not invent a refresh token when the platform sends none', async () => {
     provider.authenticate.mockResolvedValue({
       ...login,

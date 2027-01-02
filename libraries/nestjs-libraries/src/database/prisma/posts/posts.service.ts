@@ -163,7 +163,10 @@ export class PostsService {
     ) {
       const data = await this._refreshIntegrationService
         .refreshForAnalytics(getIntegration)
-        .catch((): false => false);
+        .catch((e): false => {
+          console.log(e);
+          return false;
+        });
       if (!data) {
         return [];
       }

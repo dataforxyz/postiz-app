@@ -136,6 +136,10 @@ export class NoAuthIntegrationsController {
 
         if (refresh && integrationProvider.reConnect) {
           console.log('reconnect');
+          // Without it, we can't tell whose tokens these are.
+          if (!auth.id) {
+            throw new Error('The platform did not say who logged in');
+          }
           try {
             const newAuth = await integrationProvider.reConnect(
               auth.id,

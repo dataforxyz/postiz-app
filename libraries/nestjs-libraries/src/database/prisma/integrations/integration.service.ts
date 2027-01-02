@@ -282,7 +282,13 @@ export class IntegrationService {
         integration.providerIdentifier,
         accessToken,
         refreshToken,
-        expiresIn
+        expiresIn,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        integration.rootInternalId ?? undefined
       );
     }
   }

@@ -253,8 +253,18 @@ export class IntegrationRepository {
           ]),
         }
       : {};
-    // Platforms may leave it out when the stored one is still valid.
+    // Platforms may leave it out when the stored one is still valid, but a
+    // stored one from another login would bring that login back.
     const newRefreshToken = refreshToken ? { refreshToken } : {};
+    const previousLogin =
+      rootInternalId && !refreshToken
+        ? (
+            await this._integration.model.integration.findFirst({
+              where: { organizationId: org, internalId },
+              select: { rootInternalId: true },
+            })
+          )?.rootInternalId
+        : undefined;
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -278,7 +288,7 @@ export class IntegrationRepository {
         ...postTimes,
         organizationId: org,
         refreshNeeded: false,
-        rootInternalId: internalId,
+        rootInternalId: rootInternalId || internalId,
         ...(customInstanceDetails ? { customInstanceDetails } : {}),
         additionalSettings: additionalSettings
           ? JSON.stringify(additionalSettings)
@@ -289,8 +299,8 @@ export class IntegrationRepository {
           ? { additionalSettings: JSON.stringify(additionalSettings) }
           : {}),
         ...(customInstanceDetails ? { customInstanceDetails } : {}),
-        // Another admin may reconnect a page. Its tokens then belong to their
-        // login and must not reach the other pages of the previous one.
+        // The login these tokens belong to. Another admin may have reconnected
+        // the page, and only channels behind the same login may share tokens.
         ...(rootInternalId ? { rootInternalId } : {}),
         type: type as any,
         ...(!refresh
@@ -303,6 +313,9 @@ export class IntegrationRepository {
         providerIdentifier: provider,
         token,
         ...newRefreshToken,
+        ...(previousLogin && previousLogin !== rootInternalId
+          ? { refreshToken: '' }
+          : {}),
         ...(expiresIn
           ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
           : {}),
@@ -314,22 +327,12 @@ export class IntegrationRepository {
     });
 
     if (oneTimeToken) {
-      const rootId =
-        (
-          await this._integration.model.integration.findFirst({
-            where: {
-              organizationId: org,
-              internalId: internalId,
-            },
-          })
-        )?.rootInternalId || internalId;
-
       await this._integration.model.integration.updateMany({
         where: {
           id: {
             not: upsert.id,
           },
-          rootInternalId: rootId,
+          rootInternalId: upsert.rootInternalId || internalId,
         },
         data: {
           token,
