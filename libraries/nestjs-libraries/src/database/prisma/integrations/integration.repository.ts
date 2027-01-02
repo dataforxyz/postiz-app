@@ -253,19 +253,24 @@ export class IntegrationRepository {
           ]),
         }
       : {};
-    // Platforms may leave it out when the stored one is still valid, but a
-    // stored one from another login would bring that login back. Old channels
-    // have no login recorded, so they only match themselves.
+    // Platforms may leave it out when the stored one is still valid.
     const newRefreshToken = refreshToken ? { refreshToken } : {};
-    const previous =
-      rootInternalId && !refreshToken
-        ? await this._integration.model.integration.findFirst({
-            where: { organizationId: org, internalId },
-            select: { rootInternalId: true },
-          })
-        : null;
-    const sameLogin =
-      !previous || (previous.rootInternalId || internalId) === rootInternalId;
+    let ownRefreshToken: { refreshToken?: string } = newRefreshToken;
+    if (rootInternalId && !refreshToken) {
+      // A stored one from another login would bring that login back. Old
+      // channels have no login recorded, so they only match themselves. The one
+      // read here is written back, because another admin may reconnect the page
+      // before the save below, and theirs must not end up under this login.
+      const stored = await this._integration.model.integration.findFirst({
+        where: { organizationId: org, internalId },
+        select: { rootInternalId: true, refreshToken: true },
+      });
+      const sameLogin =
+        (stored?.rootInternalId || internalId) === rootInternalId;
+      ownRefreshToken = {
+        refreshToken: (sameLogin && stored?.refreshToken) || '',
+      };
+    }
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -313,8 +318,7 @@ export class IntegrationRepository {
         profile: username,
         providerIdentifier: provider,
         token,
-        ...newRefreshToken,
-        ...(sameLogin ? {} : { refreshToken: '' }),
+        ...ownRefreshToken,
         ...(expiresIn
           ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
           : {}),

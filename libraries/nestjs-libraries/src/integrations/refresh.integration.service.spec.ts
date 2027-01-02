@@ -102,6 +102,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         refreshToken: `${login}-refresh-old`,
       });
       let rows: ReturnType<typeof row>[];
+      let afterRead: () => Promise<unknown>;
       let afterUpsert: () => Promise<unknown>;
       let repository: IntegrationRepository;
 
@@ -132,6 +133,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
       beforeEach(() => {
         rows = [row('a', 'alice'), row('b', 'alice'), row('c', 'bob')];
+        afterRead = async () => undefined;
         afterUpsert = async () => undefined;
         const integration = {
           upsert: async ({ where, create, update }: any) => {
@@ -148,7 +150,14 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
             await next();
             return result;
           },
-          findFirst: async ({ where }: any) => ({ ...find(where.internalId) }),
+          findFirst: async ({ where }: any) => {
+            const found = find(where.internalId);
+            const result = found ? { ...found } : null;
+            const next = afterRead;
+            afterRead = async () => undefined;
+            await next();
+            return result;
+          },
           updateMany: async ({ where, data }: any) =>
             rows
               .filter(
@@ -204,6 +213,32 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           'alice: alice-new, alice-refresh-new',
           'bob: bob-new, bob-refresh-new',
         ]);
+      });
+
+      it('does not keep the refresh token of a reconnect that lands during a posting refresh', async () => {
+        const service = new RefreshIntegrationService(
+          {
+            getSocialIntegration: () => ({
+              oneTimeToken: true,
+              refreshToken: async () => ({ accessToken: 'alice-late' }),
+            }),
+          } as any,
+          repository as any,
+          {} as any
+        );
+        afterRead = () => reconnect('a', 'bob', 'bob-refresh-new');
+        await service.refresh({ ...rows[0] } as any);
+        expect(tokens()).toEqual([
+          'alice: alice-late, alice-refresh-old',
+          'alice: alice-late, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does not keep the refresh token of a page another admin adds at the same time', async () => {
+        afterRead = () => reconnect('d', 'bob', 'bob-refresh-new');
+        await reconnect('d', 'alice');
+        expect(tokens()[3]).toBe('alice: alice-new, ');
       });
 
       it('does not keep the refresh token of an old page without a recorded login', async () => {
