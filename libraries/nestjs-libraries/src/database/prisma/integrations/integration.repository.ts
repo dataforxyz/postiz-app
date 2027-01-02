@@ -350,7 +350,7 @@ export class IntegrationRepository {
     oneTimeToken: boolean,
     tokens: Pick<AuthTokenDetails, 'accessToken' | 'refreshToken' | 'expiresIn'>
   ) {
-    const { accessToken, refreshToken = '', expiresIn = 999999999 } = tokens;
+    const { accessToken, refreshToken, expiresIn } = tokens;
     return this._integration.model.integration.updateMany({
       where: {
         ...(oneTimeToken && integration.rootInternalId
@@ -362,8 +362,9 @@ export class IntegrationRepository {
       },
       data: {
         token: accessToken,
-        refreshToken,
-        tokenExpiration: new Date(Date.now() + expiresIn * 1000),
+        // Without a new one, the old one is still valid.
+        ...(refreshToken ? { refreshToken } : {}),
+        tokenExpiration: new Date(Date.now() + (expiresIn || 999999999) * 1000),
         // It was only set because the tokens replaced here stopped working.
         refreshNeeded: false,
       },

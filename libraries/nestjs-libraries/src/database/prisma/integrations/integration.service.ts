@@ -18,6 +18,7 @@ import dayjs from 'dayjs';
 import { timer } from '@gitroom/helpers/utils/timer';
 import { ioRedis } from '@gitroom/nestjs-libraries/redis/redis.service';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { isTemporaryAnswer } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { IntegrationTimeDto } from '@gitroom/nestjs-libraries/dtos/integrations/integration.time.dto';
 import { UploadFactory } from '@gitroom/nestjs-libraries/upload/upload.factory';
 import { PlugDto } from '@gitroom/nestjs-libraries/dtos/plugs/plug.dto';
@@ -471,7 +472,11 @@ export class IntegrationService {
         );
         return loadAnalytics;
       } catch (e) {
-        if (e instanceof RefreshToken && !forceRefresh) {
+        if (
+          e instanceof RefreshToken &&
+          !isTemporaryAnswer(e) &&
+          !forceRefresh
+        ) {
           if (integrationProvider.supportsTokenRefresh === false) {
             await this.disconnectChannel(org.id, getIntegration);
             return [];

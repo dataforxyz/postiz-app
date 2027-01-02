@@ -24,10 +24,7 @@ const isUsable = (integration: Integration) =>
 
 @Injectable()
 export class RefreshIntegrationService {
-  private analyticsRefreshes = new Map<
-    string,
-    Promise<false | AuthTokenDetails>
-  >();
+  private analyticsRefreshes = new Map<string, Promise<boolean>>();
 
   constructor(
     private _integrationManager: IntegrationManager,
@@ -68,7 +65,7 @@ export class RefreshIntegrationService {
 
     let deadline: NodeJS.Timeout;
     try {
-      return await Promise.race([
+      const renewed = await Promise.race([
         refresh,
         new Promise<never>((_, reject) => {
           deadline = setTimeout(
@@ -77,20 +74,26 @@ export class RefreshIntegrationService {
           );
         }),
       ]);
+      if (!renewed) {
+        return false;
+      }
     } finally {
       clearTimeout(deadline!);
     }
+
+    // The channel may have been reconnected, disabled or deleted meanwhile.
+    const latest = await this.reload(integration);
+    return !!latest && isUsable(latest) && this.savedTokens(latest);
   }
 
-  private async refreshOrThrow(
-    integration: Integration
-  ): Promise<false | AuthTokenDetails> {
+  /** Returns whether newer tokens have been saved. */
+  private async refreshOrThrow(integration: Integration): Promise<boolean> {
     const before = await this.reload(integration);
     if (!before || !isUsable(before)) {
       return false;
     }
     if (this.wasRenewed(integration, before)) {
-      return this.savedTokens(before);
+      return true;
     }
 
     const socialProvider = this._integrationManager.getSocialIntegration(
@@ -121,25 +124,24 @@ export class RefreshIntegrationService {
         !!socialProvider.oneTimeToken,
         tokens
       );
+      return true;
     } catch (err) {
       if (!(err instanceof RefreshTokenRejected)) {
         throw err;
       }
 
       // Posting may have used this refresh token first and saved new ones.
-      const latest = await this.reload(integration);
-      if (!latest || !this.wasRenewed(integration, latest)) {
-        await this._integrationService.disconnectChannel(
-          integration.organizationId,
-          integration
-        );
-        return false;
+      const after = await this.reload(integration);
+      if (after && this.wasRenewed(integration, after)) {
+        return true;
       }
-    }
 
-    // The channel may have been reconnected, disabled or deleted meanwhile.
-    const after = await this.reload(integration);
-    return !!after && isUsable(after) && this.savedTokens(after);
+      await this._integrationService.disconnectChannel(
+        integration.organizationId,
+        integration
+      );
+      return false;
+    }
   }
 
   private wasRenewed(before: Integration, after: Integration) {
@@ -166,10 +168,7 @@ export class RefreshIntegrationService {
     };
   }
 
-  async refresh(
-    integration: Integration,
-    cause = ''
-  ): Promise<false | AuthTokenDetails> {
+  async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
     if (
       integration.refreshNeeded ||
       integration.disabled ||
@@ -183,11 +182,7 @@ export class RefreshIntegrationService {
       integration.providerIdentifier
     );
 
-    const refresh = await this.refreshProcess(
-      integration,
-      socialProvider,
-      cause
-    );
+    const refresh = await this.refreshProcess(integration, socialProvider, cause);
 
     if (!refresh) {
       return false as const;

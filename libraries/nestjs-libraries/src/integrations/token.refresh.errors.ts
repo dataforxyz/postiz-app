@@ -47,6 +47,18 @@ export function tokenRefreshError(status: number, body: any): Error {
   return rejected ? new RefreshTokenRejected(message) : new Error(message);
 }
 
+/**
+ * Platforms can report an invalid access token while they are failing. Analytics
+ * must not refresh or disconnect a channel because of such an answer.
+ */
+export function isTemporaryAnswer(err: any): boolean {
+  return (
+    err?.httpStatus === 429 ||
+    err?.httpStatus >= 500 ||
+    !!parseMetaGraphError(err?.details?.[0]?.json ?? '')?.is_transient
+  );
+}
+
 export async function readRefreshedTokens(response: Response): Promise<any> {
   const body: any = await response.json().catch((): undefined => undefined);
   if (!body?.access_token) {

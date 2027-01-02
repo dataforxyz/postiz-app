@@ -56,6 +56,7 @@ import {
   PostAnalyticsError,
   RefreshToken,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { isTemporaryAnswer } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { RefreshIntegrationService } from '@gitroom/nestjs-libraries/integrations/refresh.integration.service';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { stripLinks } from '@gitroom/helpers/utils/strip.links';
@@ -372,7 +373,7 @@ export class PostsService {
         return empty(e.status, e.missingScopes);
       }
       console.log(e);
-      if (e instanceof RefreshToken) {
+      if (e instanceof RefreshToken && !isTemporaryAnswer(e)) {
         if (forceRefresh) {
           return empty('reconnect_required');
         }

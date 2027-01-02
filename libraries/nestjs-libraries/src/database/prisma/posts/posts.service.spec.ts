@@ -531,6 +531,25 @@ describe('PostsService', () => {
       await expect(report()).resolves.toEqual(empty('unavailable'));
     });
 
+    it('ignores a token error sent with a temporary failure', async () => {
+      integrationManager.getSocialIntegration.mockReturnValue({
+        supportsTokenRefresh: false,
+        postAnalytics,
+      });
+      const json = JSON.stringify({ error: { code: 190, is_transient: true } });
+      for (const err of [
+        new RefreshToken('facebook', json, ''),
+        Object.assign(new RefreshToken('facebook', '{}', ''), {
+          httpStatus: 503,
+        }),
+      ]) {
+        mockPost();
+        postAnalytics.mockRejectedValueOnce(err);
+        await expect(report()).resolves.toEqual(empty('unavailable'));
+      }
+      expect(integrationService.disconnectChannel).not.toHaveBeenCalled();
+    });
+
     it('refreshes a rejected token once before asking for a reconnect', async () => {
       const rejected = new RefreshToken('youtube', '{}', '');
       refreshIntegrationService.refreshForAnalytics.mockResolvedValue({
