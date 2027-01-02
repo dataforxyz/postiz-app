@@ -15,6 +15,7 @@ import {
   SocialAbstract,
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import { readRefreshedTokens } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
@@ -128,7 +129,7 @@ export class PinterestProvider
   }
 
   async refreshToken(refreshToken: string): Promise<AuthTokenDetails> {
-    const { access_token, expires_in } = await (
+    const { access_token, expires_in } = await readRefreshedTokens(
       await fetch('https://api.pinterest.com/v5/oauth/token', {
         method: 'POST',
         headers: {
@@ -144,7 +145,7 @@ export class PinterestProvider
           redirect_uri: `${process.env.FRONTEND_URL}/integrations/social/pinterest`,
         }),
       })
-    ).json();
+    );
 
     const { id, profile_image, username } = await (
       await fetch('https://api.pinterest.com/v5/user_account', {

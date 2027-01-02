@@ -46,6 +46,7 @@ import {
 } from '@gitroom/nestjs-libraries/temporal/temporal.search.attribute';
 import {
   AnalyticsData,
+  AuthTokenDetails,
   PostAnalyticsReport,
   PostAnalyticsStatus,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
@@ -314,9 +315,11 @@ export class PostsService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      let data: Awaited<ReturnType<RefreshIntegrationService['refresh']>>;
+      let data: false | AuthTokenDetails;
       try {
-        data = await this._refreshIntegrationService.refresh(getIntegration);
+        data = await this._refreshIntegrationService.refreshForAnalytics(
+          getIntegration
+        );
       } catch (e) {
         console.log(e);
         return empty('unavailable');

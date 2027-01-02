@@ -7,6 +7,7 @@ import {
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { LinkedinProvider } from '@gitroom/nestjs-libraries/integrations/social/linkedin.provider';
+import { readRefreshedTokens } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { Integration } from '@prisma/client';
 import { Plug } from '@gitroom/helpers/decorators/plug.decorator';
@@ -45,7 +46,7 @@ export class LinkedinPageProvider
       access_token: accessToken,
       expires_in,
       refresh_token: refreshToken,
-    } = await (
+    } = await readRefreshedTokens(
       await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
         method: 'POST',
         headers: {
@@ -58,7 +59,7 @@ export class LinkedinPageProvider
           client_secret: process.env.LINKEDIN_CLIENT_SECRET!,
         }),
       })
-    ).json();
+    );
 
     const { vanityName } = await (
       await fetch('https://api.linkedin.com/v2/me', {

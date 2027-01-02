@@ -9,6 +9,7 @@ import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
+  AuthTokenDetails,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration, Organization } from '@prisma/client';
@@ -402,9 +403,15 @@ export class IntegrationService {
           Boolean(getIntegration.tokenExpiration) &&
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
-      const data = await this._refreshIntegrationService.refresh(
-        getIntegration
-      );
+      let data: false | AuthTokenDetails;
+      try {
+        data = await this._refreshIntegrationService.refreshForAnalytics(
+          getIntegration
+        );
+      } catch (e) {
+        console.log(e);
+        return [];
+      }
       if (!data) {
         return [];
       }

@@ -62,6 +62,7 @@ describe('PostsService', () => {
   };
   const refreshIntegrationService = {
     refresh: jest.fn(),
+    refreshForAnalytics: jest.fn(),
   };
 
   let service: PostsService;
@@ -287,7 +288,9 @@ describe('PostsService', () => {
     }
 
     expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(postAnalytics).not.toHaveBeenCalled();
   });
 
@@ -326,7 +329,9 @@ describe('PostsService', () => {
     await expect(
       service.checkPostAnalytics('org-1', 'post-1', 30)
     ).resolves.toEqual(insights);
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(postAnalytics).toHaveBeenCalledTimes(1);
 
     // For non-refreshable Instagram, RefreshToken disconnects directly using the original
@@ -342,7 +347,9 @@ describe('PostsService', () => {
       'org-1',
       postRecord.integration
     );
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
 
     // For refreshable providers, if refresh() returns a new token and the retried provider
     // call STILL throws RefreshToken, recursion stops after a single retry.
@@ -371,14 +378,16 @@ describe('PostsService', () => {
       },
     };
     postRepository.getPostById.mockResolvedValue(ytPost);
-    refreshIntegrationService.refresh.mockResolvedValueOnce({
+    refreshIntegrationService.refreshForAnalytics.mockResolvedValueOnce({
       accessToken: 'new-token',
     });
 
     await expect(
       service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
     ).resolves.toEqual([]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(ytAnalytics).toHaveBeenCalledTimes(2);
 
     // If a concurrent reconnect already replaced token-A with token-B before the retry reload
@@ -406,7 +415,9 @@ describe('PostsService', () => {
     await expect(
       service.checkPostAnalytics('org-1', 'post-yt', 30, false, ['int-yt'])
     ).resolves.toEqual(insights);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(ytAnalytics).toHaveBeenNthCalledWith(
       2,
       'yt-chan',
@@ -455,7 +466,7 @@ describe('PostsService', () => {
     beforeEach(() => {
       jest.spyOn(console, 'log').mockImplementation(() => undefined);
       postAnalytics.mockReset().mockResolvedValue(views);
-      refreshIntegrationService.refresh.mockReset();
+      refreshIntegrationService.refreshForAnalytics.mockReset();
       integrationManager.getSocialIntegration.mockReturnValue({
         postAnalytics,
       });
@@ -506,7 +517,9 @@ describe('PostsService', () => {
       await expect(
         service.checkPostAnalytics('org-1', 'post-1', 30)
       ).resolves.toEqual([]);
-      expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+      expect(
+        refreshIntegrationService.refreshForAnalytics
+      ).not.toHaveBeenCalled();
     });
 
     it('reports unavailable for empty results, provider errors and unsupported providers', async () => {
@@ -520,7 +533,7 @@ describe('PostsService', () => {
 
     it('refreshes a rejected token once before asking for a reconnect', async () => {
       const rejected = new RefreshToken('youtube', '{}', '');
-      refreshIntegrationService.refresh.mockResolvedValue({
+      refreshIntegrationService.refreshForAnalytics.mockResolvedValue({
         accessToken: 'token-B',
       });
       postAnalytics.mockRejectedValueOnce(rejected);
@@ -535,13 +548,17 @@ describe('PostsService', () => {
       mockPost();
       postAnalytics.mockRejectedValue(rejected);
       await expect(report()).resolves.toEqual(empty('reconnect_required'));
-      expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(2);
+      expect(
+        refreshIntegrationService.refreshForAnalytics
+      ).toHaveBeenCalledTimes(2);
 
       mockPost();
-      refreshIntegrationService.refresh.mockResolvedValue(false);
+      refreshIntegrationService.refreshForAnalytics.mockResolvedValue(false);
       await expect(report()).resolves.toEqual(empty('reconnect_required'));
 
-      refreshIntegrationService.refresh.mockRejectedValue(new Error('boom'));
+      refreshIntegrationService.refreshForAnalytics.mockRejectedValue(
+        new Error('boom')
+      );
       await expect(report()).resolves.toEqual(empty('unavailable'));
       await expect(
         service.checkPostAnalytics('org-1', 'post-1', 30)

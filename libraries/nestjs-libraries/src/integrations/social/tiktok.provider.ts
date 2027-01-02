@@ -5,6 +5,10 @@ import {
   PostResponse,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
+import {
+  readRefreshedTokens,
+  RefreshedWithoutProfile,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import {
   BadBody,
@@ -388,7 +392,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       refresh_token: refreshToken,
     };
 
-    const { access_token, refresh_token, ...all } = await (
+    const { access_token, refresh_token, ...all } = await readRefreshedTokens(
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -396,36 +400,50 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
         method: 'POST',
         body: new URLSearchParams(value).toString(),
       })
-    ).json();
+    );
     const scopes = this.scopes;
-
-    const {
-      data: {
-        user: { avatar_url, display_name, open_id, username },
-      },
-    } = await (
-      await fetch(
-        `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
-          scopes
-        )}`,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${access_token}`,
-          },
-        }
-      )
-    ).json();
-
-    return {
+    const tokens = {
       refreshToken: refresh_token,
       expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
       accessToken: access_token,
-      id: open_id.replace(/-/g, ''),
-      name: display_name,
-      picture: avatar_url || '',
-      username: username,
     };
+
+    try {
+      const {
+        data: {
+          user: { avatar_url, display_name, open_id, username },
+        },
+      } = await (
+        await fetch(
+          `https://open.tiktokapis.com/v2/user/info/?fields=${tiktokUserInfoFields(
+            scopes
+          )}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${access_token}`,
+            },
+          }
+        )
+      ).json();
+
+      return {
+        ...tokens,
+        id: open_id.replace(/-/g, ''),
+        name: display_name,
+        picture: avatar_url || '',
+        username: username,
+      };
+    } catch (err) {
+      // TikTok has already replaced the refresh token we have stored.
+      throw new RefreshedWithoutProfile({
+        ...tokens,
+        id: '',
+        name: '',
+        picture: '',
+        username: '',
+      });
+    }
   }
 
   async generateAuthUrl() {

@@ -18,6 +18,7 @@ import {
   ValidityMedia,
 } from '@gitroom/nestjs-libraries/integrations/social.abstract';
 import * as process from 'node:process';
+import { throwGoogleRefreshError } from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import dayjs from 'dayjs';
 import { GaxiosResponse } from 'gaxios/build/src/common';
 import Schema$Video = youtube_v3.Schema$Video;
@@ -286,7 +287,9 @@ export class YoutubeProvider extends SocialAbstract implements SocialProvider {
   async refreshToken(refresh_token: string): Promise<AuthTokenDetails> {
     const { client, oauth2 } = clientAndYoutube();
     client.setCredentials({ refresh_token });
-    const { credentials } = await client.refreshAccessToken();
+    const { credentials } = await client
+      .refreshAccessToken()
+      .catch(throwGoogleRefreshError);
     const user = oauth2(client);
     const expiryDate = new Date(credentials.expiry_date!);
     const unixTimestamp =

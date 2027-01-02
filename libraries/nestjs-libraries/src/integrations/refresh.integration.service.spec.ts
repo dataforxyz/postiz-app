@@ -14,6 +14,10 @@ import { RefreshIntegrationService } from './refresh.integration.service';
 import { IntegrationService } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.service';
 import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma/integrations/integration.repository';
 import { RefreshToken } from '@gitroom/nestjs-libraries/integrations/social.abstract';
+import {
+  RefreshedWithoutProfile,
+  RefreshTokenRejected,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 import { InstagramProvider } from '@gitroom/nestjs-libraries/integrations/social/instagram.provider';
 import { FacebookProvider } from '@gitroom/nestjs-libraries/integrations/social/facebook.provider';
 
@@ -455,7 +459,8 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).resolves.toEqual([]);
       expect(ytProvider.refreshToken).toHaveBeenCalledTimes(1);
       expect(ytAnalytics).toHaveBeenCalledTimes(2);
-      expect(integrationRepository.getIntegrationById).toHaveBeenLastCalledWith(
+      expect(integrationRepository.getIntegrationById).toHaveBeenNthCalledWith(
+        3,
         'org-1',
         'yt-1',
         ['yt-1']
@@ -529,6 +534,142 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       ).resolves.toEqual([{ label: 'Views', percentageChange: 0, data: [] }]);
       expect(ytRefresh).not.toHaveBeenCalled();
       expect(ytAnalytics).toHaveBeenNthCalledWith(2, '17841459203796488', 'token-B', 7);
+    });
+
+    describe('refreshes started by analytics reads', () => {
+      const refreshToken = jest.fn();
+      const analytics = jest.fn();
+      const expired = makeIntegration({
+        providerIdentifier: 'tiktok',
+        token: 'token-A',
+        refreshToken: 'refresh-A',
+      });
+      const renewed = {
+        id: '',
+        name: '',
+        username: '',
+        accessToken: 'token-B',
+        refreshToken: 'refresh-B',
+        expiresIn: 3600,
+      };
+      const views = [
+        { label: 'Views', percentageChange: 0, data: [] as any[] },
+      ];
+      const read = () =>
+        integrationService.checkAnalytics(
+          { id: 'org-1' } as any,
+          'int-1',
+          // Results are cached per date, so each read needs its own.
+          String(++date)
+        );
+      let date = 1000;
+
+      beforeEach(() => {
+        jest.spyOn(console, 'log').mockImplementation(() => undefined);
+        refreshToken.mockReset().mockResolvedValue(renewed);
+        analytics.mockReset().mockResolvedValue(views);
+        integrationManager.getSocialIntegration.mockReturnValue({
+          refreshToken,
+          analytics,
+        });
+        integrationRepository.getIntegrationById.mockImplementation(
+          async () => ({ ...expired })
+        );
+        integrationRepository.disconnectChannel.mockResolvedValue(true);
+      });
+
+      afterEach(() => jest.restoreAllMocks());
+
+      it('keeps the channel connected after a temporary failure and recovers on the next read', async () => {
+        refreshToken.mockRejectedValueOnce(new TypeError('fetch failed'));
+
+        await expect(read()).resolves.toEqual([]);
+        expect(analytics).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+        expect(notificationService.inAppNotification).not.toHaveBeenCalled();
+
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).toHaveBeenCalledTimes(2);
+      });
+
+      it('disconnects when the platform rejects the refresh token or there is none', async () => {
+        refreshToken.mockRejectedValue(new RefreshTokenRejected('rejected'));
+        await expect(read()).resolves.toEqual([]);
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledWith(
+          'org-1',
+          'int-1',
+          'token-A'
+        );
+        expect(notificationService.inAppNotification).toHaveBeenCalledTimes(1);
+
+        refreshToken.mockClear();
+        await expect(
+          refreshService.refreshForAnalytics({ ...expired, refreshToken: '' })
+        ).resolves.toBe(false);
+        expect(refreshToken).not.toHaveBeenCalled();
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(
+          2
+        );
+      });
+
+      it('leaves posting refreshes disconnecting on any failure', async () => {
+        refreshToken.mockRejectedValue(new TypeError('fetch failed'));
+        await expect(refreshService.refresh(expired)).resolves.toBe(false);
+        refreshToken.mockRejectedValue(new RefreshedWithoutProfile(renewed));
+        await expect(refreshService.refresh(expired)).resolves.toBe(false);
+        expect(integrationRepository.disconnectChannel).toHaveBeenCalledTimes(
+          2
+        );
+      });
+
+      it('saves replaced tokens even when the profile could not be loaded', async () => {
+        refreshToken.mockRejectedValue(new RefreshedWithoutProfile(renewed));
+
+        await expect(read()).resolves.toEqual(views);
+        expect(analytics).toHaveBeenCalledWith(
+          expired.internalId,
+          'token-B',
+          expect.any(Number)
+        );
+        expect(
+          integrationRepository.createOrUpdateIntegration.mock.calls[0]
+        ).toEqual(expect.arrayContaining(['token-B', 'refresh-B', 3600]));
+      });
+
+      it('uses a refresh token once across parallel reads', async () => {
+        await expect(Promise.all([read(), read(), read()])).resolves.toEqual([
+          views,
+          views,
+          views,
+        ]);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+      });
+
+      it('uses tokens another process saved instead of refreshing or disconnecting', async () => {
+        const saved = { ...expired, token: 'token-C' };
+
+        // Saved before this read started refreshing.
+        integrationRepository.getIntegrationById
+          .mockResolvedValueOnce({ ...expired })
+          .mockResolvedValueOnce(saved);
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).not.toHaveBeenCalled();
+
+        // Saved while the platform was rejecting our older refresh token.
+        refreshToken.mockRejectedValue(new RefreshTokenRejected('used'));
+        integrationRepository.getIntegrationById
+          .mockResolvedValueOnce({ ...expired })
+          .mockResolvedValueOnce({ ...expired })
+          .mockResolvedValueOnce(saved);
+        await expect(read()).resolves.toEqual(views);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+
+        expect(analytics.mock.calls.map(([, token]) => token)).toEqual([
+          'token-C',
+          'token-C',
+        ]);
+        expect(integrationRepository.disconnectChannel).not.toHaveBeenCalled();
+      });
     });
 
     it('saveProviderPage clears refreshNeeded and tokenExpiration for non-refreshable page providers', async () => {

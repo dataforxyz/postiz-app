@@ -7,16 +7,111 @@ import {
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { TemporalService } from 'nestjs-temporal-core';
+import {
+  RefreshedWithoutProfile,
+  RefreshTokenRejected,
+} from '@gitroom/nestjs-libraries/integrations/token.refresh.errors';
 
 @Injectable()
 export class RefreshIntegrationService {
+  private analyticsRefreshes = new Map<
+    string,
+    Promise<false | AuthTokenDetails>
+  >();
+
   constructor(
     private _integrationManager: IntegrationManager,
     @Inject(forwardRef(() => IntegrationService))
     private _integrationService: IntegrationService,
     private _temporalService: TemporalService
   ) {}
-  async refresh(integration: Integration, cause = ''): Promise<false | AuthTokenDetails> {
+
+  /**
+   * Refresh for analytics reads, which run often and unattended. The channel is
+   * only disconnected when the platform rejects the refresh token. Any other
+   * failure is thrown, so a later read can try again.
+   */
+  refreshForAnalytics(
+    integration: Integration
+  ): Promise<false | AuthTokenDetails> {
+    // Some platforms accept a refresh token once, so parallel reads share it.
+    const running = this.analyticsRefreshes.get(integration.id);
+    if (running) {
+      return running;
+    }
+
+    const refresh = this.refreshOrThrow(integration).finally(() =>
+      this.analyticsRefreshes.delete(integration.id)
+    );
+    this.analyticsRefreshes.set(integration.id, refresh);
+    return refresh;
+  }
+
+  private async refreshOrThrow(
+    integration: Integration
+  ): Promise<false | AuthTokenDetails> {
+    const alreadySaved = await this.tokensSavedSince(integration);
+    if (alreadySaved) {
+      return alreadySaved;
+    }
+
+    try {
+      if (!integration.refreshToken) {
+        throw new RefreshTokenRejected('There is no refresh token');
+      }
+      return await this.refresh(integration, '', true);
+    } catch (err) {
+      if (!(err instanceof RefreshTokenRejected)) {
+        throw err;
+      }
+
+      // Posting may have used this refresh token first and saved new ones.
+      const savedByAnother = await this.tokensSavedSince(integration);
+      if (savedByAnother) {
+        return savedByAnother;
+      }
+
+      await this._integrationService.disconnectChannel(
+        integration.organizationId,
+        integration
+      );
+      return false;
+    }
+  }
+
+  private async tokensSavedSince(
+    integration: Integration
+  ): Promise<false | AuthTokenDetails> {
+    const latest = await this._integrationService.getIntegrationById(
+      integration.organizationId,
+      integration.id
+    );
+    if (
+      !latest ||
+      latest.token === integration.token ||
+      latest.refreshNeeded ||
+      latest.disabled ||
+      latest.deletedAt ||
+      latest.inBetweenSteps
+    ) {
+      return false;
+    }
+
+    return {
+      id: latest.internalId,
+      name: latest.name,
+      accessToken: latest.token,
+      refreshToken: latest.refreshToken || '',
+      picture: latest.picture || '',
+      username: latest.profile || '',
+    };
+  }
+
+  async refresh(
+    integration: Integration,
+    cause = '',
+    throwOnFailure = false
+  ): Promise<false | AuthTokenDetails> {
     if (
       integration.refreshNeeded ||
       integration.disabled ||
@@ -30,7 +125,12 @@ export class RefreshIntegrationService {
       integration.providerIdentifier
     );
 
-    const refresh = await this.refreshProcess(integration, socialProvider, cause);
+    const refresh = await this.refreshProcess(
+      integration,
+      socialProvider,
+      cause,
+      throwOnFailure
+    );
 
     if (!refresh) {
       return false as const;
@@ -85,11 +185,20 @@ export class RefreshIntegrationService {
   private async refreshProcess(
     integration: Integration,
     socialProvider: SocialProvider,
-    cause = ''
+    cause = '',
+    throwOnFailure = false
   ): Promise<AuthTokenDetails | false> {
     const refresh: false | AuthTokenDetails = await socialProvider
       .refreshToken(integration.refreshToken)
-      .catch((err) => false);
+      .catch((err) => {
+        if (!throwOnFailure) {
+          return false;
+        }
+        if (err instanceof RefreshedWithoutProfile) {
+          return err.tokens;
+        }
+        throw err;
+      });
 
     if (!refresh || !refresh.accessToken) {
       await this._integrationService.disconnectChannel(
