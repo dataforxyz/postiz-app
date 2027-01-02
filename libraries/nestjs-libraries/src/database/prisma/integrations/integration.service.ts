@@ -1195,10 +1195,6 @@ export class IntegrationService {
     const integrationProvider = this._integrationManager.getSocialIntegration(
       getIntegration.providerIdentifier
     );
-    if (!integrationProvider?.analytics) {
-      return [];
-    }
-
     // Don't refresh, and maybe disconnect, a channel that has nothing to read.
     if (!integrationProvider?.analytics) {
       return [];
@@ -1220,7 +1216,8 @@ export class IntegrationService {
       let data: false | AuthTokenDetails;
       try {
         data = await this._refreshIntegrationService.refreshForAnalytics(
-          getIntegration
+          getIntegration,
+          cause
         );
       } catch (e) {
         console.log(e);

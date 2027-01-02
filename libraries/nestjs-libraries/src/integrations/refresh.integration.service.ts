@@ -40,17 +40,30 @@ export class RefreshIntegrationService {
    * failure is thrown, so a later read can try again.
    */
   async refreshForAnalytics(
-    integration: Integration
+    integration: Integration,
+    cause = ''
   ): Promise<false | AuthTokenDetails> {
+    const socialProvider = this._integrationManager.getSocialIntegration(
+      integration.providerIdentifier
+    );
     // Some platforms accept a refresh token once, and LinkedIn pages behind one
     // login hold the same one, so reads share the refresh by its token.
-    const key = integration.refreshToken || integration.id;
+    // Non-oneTimeToken providers only update the initiating row in
+    // saveRefreshedTokens, so sibling channels copied from one login must
+    // refresh by integration.id instead of sharing a refresh that only saves
+    // one row.
+    const key =
+      socialProvider?.oneTimeToken &&
+      integration.rootInternalId &&
+      integration.refreshToken
+        ? `${integration.rootInternalId}:${integration.refreshToken}`
+        : integration.id;
 
     // A reader that gives up must not start a second refresh. The first one may
     // already have used the refresh token without having saved the new one.
     let refresh = this.analyticsRefreshes.get(key);
     if (!refresh) {
-      refresh = this.refreshOrThrow(integration);
+      refresh = this.refreshOrThrow(integration, cause);
       this.analyticsRefreshes.set(key, refresh);
 
       const forget = () => {
@@ -88,7 +101,10 @@ export class RefreshIntegrationService {
   }
 
   /** Returns whether newer tokens have been saved. */
-  private async refreshOrThrow(integration: Integration): Promise<boolean> {
+  private async refreshOrThrow(
+    integration: Integration,
+    cause = ''
+  ): Promise<boolean> {
     const before = await this.reload(integration);
     if (!before || !isUsable(before)) {
       return false;
@@ -137,9 +153,11 @@ export class RefreshIntegrationService {
         return true;
       }
 
+      const message = socialProvider.refreshErrorMessage?.(err) || cause;
       await this._integrationService.disconnectChannel(
         integration.organizationId,
-        integration
+        integration,
+        ...(message ? [message] : [])
       );
       return false;
     }

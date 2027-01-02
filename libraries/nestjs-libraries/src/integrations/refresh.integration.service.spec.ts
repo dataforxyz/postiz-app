@@ -62,7 +62,9 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
 
     it('createOrUpdateIntegration keeps the stored refresh token when there is no new one', async () => {
       const model = {
-        upsert: jest.fn().mockResolvedValue({ id: 'int-1' }),
+        upsert: jest
+          .fn()
+          .mockResolvedValue({ id: 'int-1', rootInternalId: 'member' }),
         findFirst: jest.fn().mockResolvedValue({ rootInternalId: 'member' }),
         updateMany: jest.fn(),
       };
@@ -108,6 +110,80 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
         expect(siblings).not.toHaveProperty('refreshToken');
         expect(update.token).toBe('token-B');
       }
+    });
+
+    it('saveRefreshedTokens matches decrypted tokens and guards updates with ciphertext when encryption is enabled', async () => {
+      let nonce = 0;
+      const encrypted = {
+        hasProvider: () => true,
+        encrypt: async (value: string) => `enc:${++nonce}:${value}`,
+        encryptFields: async (row: unknown) => row,
+        decrypt: async (value: string) => value.replace(/^enc:\d+:/, ''),
+        decryptFields: async (row: unknown) => row,
+      };
+      const model = {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'page-1',
+            token: 'enc:1:token-A',
+            refreshToken: 'enc:2:refresh-A',
+          },
+          {
+            id: 'page-2',
+            token: 'enc:3:token-A',
+            refreshToken: 'enc:4:refresh-A',
+          },
+          {
+            id: 'page-reconnected',
+            token: 'enc:5:token-C',
+            refreshToken: 'enc:6:refresh-C',
+          },
+        ]),
+        updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+      };
+      const repository = new IntegrationRepository(
+        { model: { integration: model } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        encrypted as any,
+        {} as any
+      );
+
+      await repository.saveRefreshedTokens(
+        makeIntegration({
+          id: 'page-1',
+          rootInternalId: 'member',
+          token: 'token-A',
+          refreshToken: 'refresh-A',
+        }),
+        true,
+        {
+          accessToken: 'token-B',
+          refreshToken: 'refresh-B',
+          expiresIn: 3600,
+        }
+      );
+
+      expect(model.findMany).toHaveBeenCalledWith({
+        where: { rootInternalId: 'member', deletedAt: null },
+        select: { id: true, token: true, refreshToken: true },
+      });
+      expect(model.updateMany).toHaveBeenCalledWith({
+        where: {
+          rootInternalId: 'member',
+          deletedAt: null,
+          id: { in: ['page-1', 'page-2'] },
+          token: { in: ['enc:1:token-A', 'enc:3:token-A'] },
+        },
+        data: expect.objectContaining({
+          token: 'enc:1:token-B',
+          refreshToken: 'enc:2:refresh-B',
+          refreshNeeded: false,
+        }),
+      });
     });
 
     describe('with two admins of the same LinkedIn pages', () => {
@@ -1578,12 +1654,21 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       });
 
       it('checks each page itself after a shared refresh', async () => {
-        const page = (id: string) => ({ ...expired, id });
+        integrationManager.getSocialIntegration.mockReturnValue({
+          oneTimeToken: true,
+          refreshToken,
+        });
+        const page = (id: string) => ({
+          ...expired,
+          id,
+          rootInternalId: 'member',
+        });
         refreshToken.mockImplementationOnce(async () => {
           integrationRepository.getIntegrationById.mockImplementation(
             async (_org: string, id: string) => ({
               ...stored,
               id,
+              rootInternalId: 'member',
               disabled: id === 'page-2',
             })
           );
@@ -1598,6 +1683,97 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
           expect.objectContaining({ accessToken: 'token-B' }),
           false,
         ]);
+        expect(refreshToken).toHaveBeenCalledTimes(1);
+      });
+
+      it('refreshes sibling channels independently when the provider is not oneTimeToken', async () => {
+        const rows = new Map<string, typeof expired>([
+          [
+            'loc-1',
+            {
+              ...expired,
+              id: 'loc-1',
+              internalId: 'loc-1',
+              rootInternalId: 'google-user',
+              providerIdentifier: 'gmb',
+            },
+          ],
+          [
+            'loc-2',
+            {
+              ...expired,
+              id: 'loc-2',
+              internalId: 'loc-2',
+              rootInternalId: 'google-user',
+              providerIdentifier: 'gmb',
+            },
+          ],
+        ]);
+        integrationRepository.getIntegrationById.mockImplementation(
+          async (_org: string, id: string) => ({ ...rows.get(id)! })
+        );
+        // Mirrors saveRefreshedTokens when oneTimeToken is false: only the
+        // initiating row is updated.
+        saveRefreshedTokens.mockImplementation(
+          async (old, oneTimeToken, tokens) => {
+            expect(oneTimeToken).toBe(false);
+            const row = rows.get(old.id);
+            if (row && row.token === old.token) {
+              row.token = tokens.accessToken;
+              row.refreshToken = tokens.refreshToken || row.refreshToken;
+            }
+          }
+        );
+        let calls = 0;
+        refreshToken.mockImplementation(async () => ({
+          ...renewed,
+          accessToken: `token-B-${++calls}`,
+        }));
+
+        const results = await Promise.all([
+          refreshService.refreshForAnalytics({ ...rows.get('loc-1')! }),
+          refreshService.refreshForAnalytics({ ...rows.get('loc-2')! }),
+        ]);
+
+        expect(refreshToken).toHaveBeenCalledTimes(2);
+        expect(results).toEqual([
+          expect.objectContaining({ accessToken: 'token-B-1' }),
+          expect.objectContaining({ accessToken: 'token-B-2' }),
+        ]);
+      });
+
+      it('includes provider refreshErrorMessage when disconnecting on analytics refresh rejection', async () => {
+        const youtube = new YoutubeProvider();
+        const raptError = Object.assign(
+          new RefreshTokenRejected(
+            'Token refresh failed with status 400 (invalid_grant)'
+          ),
+          {
+            response: {
+              status: 400,
+              data: {
+                error: 'invalid_grant',
+                error_subtype: 'invalid_rapt',
+              },
+            },
+          }
+        );
+        refreshToken.mockRejectedValueOnce(raptError);
+        integrationManager.getSocialIntegration.mockReturnValue({
+          refreshToken,
+          analytics,
+          refreshErrorMessage: youtube.refreshErrorMessage.bind(youtube),
+        });
+
+        await expect(read()).resolves.toEqual([]);
+        expect(notificationService.inAppNotification).toHaveBeenCalledWith(
+          'org-1',
+          expect.stringContaining('disconnected'),
+          expect.stringContaining('mark Postiz as a trusted app'),
+          true,
+          false,
+          'info'
+        );
       });
 
       it.each(

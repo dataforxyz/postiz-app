@@ -846,7 +846,7 @@ export class IntegrationRepository {
     if (oneTimeToken) {
       // the root of the row just written: reading it back in a second query
       // could see a root a concurrent reconnect moved in between
-      await copyToSameLogin(upsert.rootInternalId || internalId, {
+      await copyToSameLogin(upsert.rootInternalId, {
         id: upsert.id,
       });
     }

@@ -179,6 +179,33 @@ describe('Telling a rejected refresh token from a temporary failure', () => {
     }
   );
 
+  it('youtube: preserves Google response on RefreshTokenRejected for invalid_rapt messaging', async () => {
+    const provider = new YoutubeProvider();
+    (
+      jest.spyOn(
+        google.auth.OAuth2.prototype,
+        'refreshAccessToken'
+      ) as jest.SpyInstance
+    ).mockRejectedValueOnce(
+      Object.assign(new Error('invalid_grant'), {
+        response: {
+          status: 400,
+          data: {
+            error: 'invalid_grant',
+            error_subtype: 'invalid_rapt',
+            error_description: 'reauth related error (invalid_rapt)',
+          },
+        },
+      })
+    );
+
+    const err = await failure(provider);
+    expect(err).toBeInstanceOf(RefreshTokenRejected);
+    expect(provider.refreshErrorMessage(err)).toContain(
+      'mark Postiz as a trusted app'
+    );
+  });
+
   it.each([new TiktokProvider(), new LinkedinPageProvider()])(
     '$identifier: keeps the new tokens when loading the profile fails',
     async (provider) => {

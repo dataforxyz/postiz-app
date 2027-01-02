@@ -218,7 +218,7 @@ export class PostsService {
           dayjs(getIntegration.tokenExpiration).isBefore(dayjs())))
     ) {
       const data = await this._refreshIntegrationService
-        .refreshForAnalytics(getIntegration)
+        .refreshForAnalytics(getIntegration, cause)
         .catch((e): false => {
           console.log(e);
           return false;
