@@ -7,16 +7,22 @@ import { PostsService } from '@gitroom/nestjs-libraries/database/prisma/posts/po
 import { makeId } from '@gitroom/nestjs-libraries/services/make.is';
 import { AllProvidersSettings } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/all.providers.settings';
 import { Integration } from '@prisma/client';
-import { checkAuth } from '@gitroom/nestjs-libraries/chat/auth.context';
+import {
+  checkAuth,
+  onPlatform,
+} from '@gitroom/nestjs-libraries/chat/auth.context';
+import {
+  getAllowedToolIntegrationIds,
+  isToolIntegrationAllowed,
+} from '@gitroom/nestjs-libraries/chat/tools/token-scope.utils';
+import type { SocialPlatform } from '@gitroom/nestjs-libraries/integrations/integration.manager';
+import { POSTS_WIDGET_URI } from '@gitroom/nestjs-libraries/chat/ui/posts.widget';
+import dayjs from 'dayjs';
+import utc from 'dayjs/plugin/utc';
 import {
   ValidUrlExtension,
   ValidUrlPath,
 } from '@gitroom/helpers/utils/valid.url.path';
-import {
-  ensureToolPermission,
-  getAllowedToolIntegrationIds,
-  isToolIntegrationAllowed,
-} from '@gitroom/nestjs-libraries/chat/tools/token-scope.utils';
 
 const validUrlExtension = new ValidUrlExtension();
 const validUrlPath = new ValidUrlPath();
@@ -32,6 +38,39 @@ const attachmentUrl = z
     message: validUrlExtension.defaultMessage({} as any),
   });
 
+// Attachments are either a plain URL string or { path, alt?, thumbnail?,
+// thumbnailTimestamp? }, the same per-media fields as the public API.
+export const attachment = z.union([
+  attachmentUrl,
+  z.object({
+    path: attachmentUrl,
+    alt: z.string().optional(),
+    thumbnail: attachmentUrl.optional(),
+    thumbnailTimestamp: z.number().int().min(0).optional(),
+  }),
+]);
+
+export const toMedia = (
+  a:
+    | string
+    | {
+        path: string;
+        alt?: string;
+        thumbnail?: string;
+        thumbnailTimestamp?: number;
+      }
+) =>
+  typeof a === 'string'
+    ? { path: a }
+    : {
+        path: a.path,
+        alt: a.alt,
+        thumbnail: a.thumbnail,
+        thumbnailTimestamp: a.thumbnailTimestamp,
+      };
+
+dayjs.extend(utc);
+
 @Injectable()
 export class IntegrationSchedulePostTool implements AgentToolInterface {
   constructor(
@@ -39,32 +78,56 @@ export class IntegrationSchedulePostTool implements AgentToolInterface {
     private _integrationService: IntegrationService
   ) {}
   name = 'integrationSchedulePostTool';
+  perPlatform = true;
 
-  run() {
+  run(platform?: SocialPlatform) {
     return createTool({
       id: 'schedulePostTool',
       mcp: {
         annotations: {
           title: 'Schedule Social Media Post',
           readOnlyHint: false,
-          destructiveHint: false,
+          destructiveHint: true,
           idempotentHint: false,
           openWorldHint: true,
         },
+        // apps that support MCP Apps show the created posts in a widget
+        _meta: {
+          ui: {
+            resourceUri: POSTS_WIDGET_URI,
+          },
+        },
       },
-      description: `
-This tool allows you to schedule a post to a social media platform, based on integrationSchema tool.
-So for example:
+      description: platform
+        ? `Creates draft, scheduled or immediate posts on the connected ${platform.name} channels.
+Examples of the input shape:
 
-If the user want to post a post to LinkedIn with one comment
+A single ${platform.name} post with one comment
 - socialPost array length will be one
 - postsAndComments array length will be two (one for the post, one for the comment)
 
-If the user want to post 20 posts for facebook each in individual days without comments
+20 ${platform.name} posts each on individual days without comments
 - socialPost array length will be 20
 - postsAndComments array length will be one
 
-If the tools return errors, you would need to rerun it with the right parameters, don't ask again, just run it
+The settings of each post follow the settings schema of its channel. Existing posts are not updated or deleted.
+On success, each item in output contains a previewUrl, a page that shows the post.
+If validation fails, the result contains output.errors describing what is wrong.`
+        : `
+Use this when the user wants to create a draft, scheduled, or immediate social media post on their connected channels, based on the integrationSchema tool.
+Examples of the input shape:
+
+A single LinkedIn post with one comment
+- socialPost array length will be one
+- postsAndComments array length will be two (one for the post, one for the comment)
+
+20 Facebook posts each on individual days without comments
+- socialPost array length will be 20
+- postsAndComments array length will be one
+
+Do not use this to update or delete existing posts.
+On success, each item in output contains a previewUrl the user can open to see the post.
+If validation fails, the result contains output.errors describing what to fix; the call can be retried with corrected parameters.
 `,
       inputSchema: z.object({
         socialPost: z
@@ -76,18 +139,24 @@ If the tools return errors, you would need to rerun it with the right parameters
               isPremium: z
                 .boolean()
                 .describe(
-                  "If the integration is X, return if it's premium or not"
+                  platform
+                    ? `Whether the ${platform.name} account is a premium one, false when unknown`
+                    : "If the integration is X, return if it's premium or not"
                 ),
               date: z.string().describe('The date of the post in UTC time'),
               shortLink: z
                 .boolean()
                 .describe(
-                  'If the post has a link inside, we can ask the user if they want to add a short link'
+                  platform
+                    ? 'Whether the links inside the post are shortened'
+                    : 'If the post has a link inside, we can ask the user if they want to add a short link'
                 ),
               type: z
                 .enum(['draft', 'schedule', 'now'])
                 .describe(
-                  'The type of the post, if we pass now, we should pass the current date also'
+                  platform
+                    ? 'draft, schedule, or now to publish immediately, with the current date as the date'
+                    : 'The type of the post, if we pass now, we should pass the current date also'
                 ),
               postsAndComments: z
                 .array(
@@ -95,11 +164,17 @@ If the tools return errors, you would need to rerun it with the right parameters
                     content: z
                       .string()
                       .describe(
-                        "The content of the post, HTML, Each line must be wrapped in <p> here is the possible tags: h1, h2, h3, u, strong, li, ul, p (you can't have u and strong together)"
+                        platform
+                          ? 'The content of the post in HTML, with each line wrapped in <p>. Supported tags: h1, h2, h3, u, strong, li, ul, p (u and strong cannot be combined), img (<img src="...">) for channels whose rules say pictures go inside the content, and span only for a mention, in the exact format given by the mention lookup of the channel'
+                          : 'The content of the post, HTML, Each line must be wrapped in <p> here is the possible tags: h1, h2, h3, u, strong, li, ul, p (you can\'t have u and strong together), img (<img src="...">) only when the integration rules say pictures go inside the content, and span only for a mention in the exact format given by a mention tool from the integrationSchema tools'
                       ),
                     attachments: z
-                      .array(attachmentUrl)
-                      .describe('The image of the post (URLS)'),
+                      .array(attachment)
+                      .describe(
+                        platform
+                          ? 'The media of the post: either an uploaded media URL string, or { path, alt?, thumbnail?, thumbnailTimestamp? } where path is the uploaded media URL, alt is its alt text, thumbnail is the path of an uploaded jpeg/png used as the video thumbnail / cover, and thumbnailTimestamp is the video frame to use as the cover, in milliseconds'
+                          : 'The media of the post: either an uploaded media URL string, or { path, alt?, thumbnail?, thumbnailTimestamp? } where path is the uploaded media URL, alt is its alt text, thumbnail is the path of an uploaded jpeg/png (returned by uploadFromUrlTool) used as the video thumbnail / cover, and thumbnailTimestamp is the video frame to use as the cover, in milliseconds'
+                      ),
                   })
                 )
                 .describe(
@@ -114,12 +189,16 @@ If the tools return errors, you would need to rerun it with the right parameters
                     value: z
                       .any()
                       .describe(
-                        'Value of the key, always prefer the id then label if possible'
+                        platform
+                          ? 'Value of the key. A field the settings schema describes as an id takes the id, not the display label'
+                          : 'Value of the key, always prefer the id then label if possible. When the settings schema says a field is an id, pass the id returned by the channel tools, never the display label'
                       ),
                   })
                 )
                 .describe(
-                  'This relies on the integrationSchema tool to get the settings [input:settings]'
+                  platform
+                    ? 'The settings of the channel, as described by its settings schema'
+                    : 'This relies on the integrationSchema tool to get the settings [input:settings]'
                 ),
             })
           )
@@ -131,36 +210,74 @@ If the tools return errors, you would need to rerun it with the right parameters
             z.object({
               postId: z.string(),
               integration: z.string(),
+              previewUrl: z
+                .string()
+                .describe(
+                  platform
+                    ? 'Public preview page of the created post'
+                    : 'Public preview page of the created post, share it with the user'
+                ),
+              integrationName: z.string().optional(),
+              platform: z.string().optional(),
+              integrationPicture: z
+                .string()
+                .nullable()
+                .optional()
+                .describe(
+                  "The channel's profile picture URL, null when it has none"
+                ),
+              // what was created, for the posts widget: hosts don't all send
+              // the tool input to the widget
+              publishDate: z.string().optional().describe('UTC time'),
+              type: z.enum(['draft', 'schedule', 'now']).optional(),
+              content: z
+                .string()
+                .optional()
+                .describe('The content of the post'),
+              attachments: z
+                .array(attachment)
+                .optional()
+                .describe('The media of the post'),
             })
           )
           .or(z.object({ errors: z.string() })),
       }),
-      execute: async (args, options) => {
-        const { context, runtimeContext } = args;
-        checkAuth(args, options);
-        ensureToolPermission('write');
-        const organizationId = JSON.parse(
-          // @ts-ignore
-          runtimeContext.get('organization') as string
-        ).id;
+      execute: async (inputData, context) => {
+        const organizationId = checkAuth(context, 'write').id;
+        const allowedIds = getAllowedToolIntegrationIds();
+        if (
+          inputData.socialPost.some(
+            (post: { integrationId: string }) =>
+              !isToolIntegrationAllowed(post.integrationId)
+          )
+        ) {
+          return { output: { errors: 'Integration not found' } };
+        }
         const finalOutput = [];
 
-        const integrations = {} as Record<string, Integration>;
-        const allowedIntegrationIds = getAllowedToolIntegrationIds();
-        for (const platform of context.socialPost) {
-          if (!isToolIntegrationAllowed(platform.integrationId)) {
-            return { output: { errors: 'Integration not found' } };
+        const integrations = new Map<string, Integration>();
+        for (const post of inputData.socialPost) {
+          const integration = await this._integrationService.getIntegrationById(
+            organizationId,
+            post.integrationId,
+            allowedIds
+          );
+          if (
+            !integration ||
+            integration.deletedAt ||
+            !onPlatform(platform, integration.providerIdentifier)
+          ) {
+            return {
+              output: {
+                errors: `Integration with id ${post.integrationId} not found`,
+              },
+            };
           }
-          integrations[platform.integrationId] =
-            await this._integrationService.getIntegrationById(
-              organizationId,
-              platform.integrationId,
-              allowedIntegrationIds
-            );
+          integrations.set(post.integrationId, integration);
 
           // Same server-side validation as the dashboard / public API
           // (settings DTO + media checkValidity + empty / too-long content).
-          const settings = platform.settings.reduce(
+          const settings = post.settings.reduce(
             (acc: AllProvidersSettings, s: { key: string; value: any }) => ({
               ...acc,
               [s.key]: s.value,
@@ -172,13 +289,11 @@ If the tools return errors, you would need to rerun it with the right parameters
             organizationId,
             [
               {
-                integration: { id: platform.integrationId },
+                integration: { id: post.integrationId },
                 settings,
-                value: platform.postsAndComments.map((p: any) => ({
+                value: post.postsAndComments.map((p: any) => ({
                   content: p.content,
-                  image: (p.attachments || []).map((path: string) => ({
-                    path,
-                  })),
+                  image: (p.attachments || []).map(toMedia),
                 })),
               },
             ]
@@ -192,7 +307,7 @@ If the tools return errors, you would need to rerun it with the right parameters
             };
           }
 
-          if (platform.type !== 'draft') {
+          if (post.type !== 'draft') {
             if (!validation.valid) {
               return {
                 output: {
@@ -221,44 +336,64 @@ If the tools return errors, you would need to rerun it with the right parameters
           }
         }
 
-        for (const post of context.socialPost) {
-          const integration = integrations[post.integrationId];
+        for (const post of inputData.socialPost) {
+          const integration = integrations.get(post.integrationId)!;
 
-          if (!integration) {
-            throw new Error('Integration not found');
-          }
-
-          const output = await this._postsService.createPost(organizationId, {
-            date: post.date,
-            type: post.type as 'draft' | 'schedule' | 'now',
-            shortLink: post.shortLink,
-            tags: [],
-            posts: [
-              {
-                integration,
-                group: makeId(10),
-                settings: post.settings.reduce(
-                  (acc: AllProvidersSettings, s: { key: string; value: any }) => ({
-                    ...acc,
-                    [s.key]: s.value,
-                  }),
-                  {
+          const output = await this._postsService.createPost(
+            organizationId,
+            {
+              date: post.date,
+              type: post.type as 'draft' | 'schedule' | 'now',
+              shortLink: post.shortLink,
+              tags: [],
+              posts: [
+                {
+                  integration,
+                  group: makeId(10),
+                  settings: {
+                    ...post.settings.reduce(
+                      (
+                        acc: AllProvidersSettings,
+                        s: { key: string; value: any }
+                      ) => ({
+                        ...acc,
+                        [s.key]: s.value,
+                      }),
+                      {} as AllProvidersSettings
+                    ),
+                    // always the channel's own, whatever the caller passed
                     __type: integration.providerIdentifier,
-                  } as AllProvidersSettings
-                ),
-                value: post.postsAndComments.map((p: any) => ({
-                  content: p.content,
-                  id: makeId(10),
-                  delay: 0,
-                  image: p.attachments.map((p: any) => ({
+                  } as AllProvidersSettings,
+                  value: post.postsAndComments.map((p: any) => ({
+                    content: p.content,
                     id: makeId(10),
-                    path: p,
+                    delay: 0,
+                    image: p.attachments.map((a: any) => ({
+                      id: makeId(10),
+                      ...toMedia(a),
+                    })),
                   })),
-                })),
-              },
-            ],
-          }, 'MCP', allowedIntegrationIds);
-          finalOutput.push(...output);
+                },
+              ],
+            },
+            'MCP',
+            allowedIds
+          );
+          // Same public preview page the calendar "Preview Post" button opens.
+          finalOutput.push(
+            ...output.map((p) => ({
+              ...p,
+              previewUrl: `${process.env.FRONTEND_URL}/p/${p.postId}?share=true`,
+              // the channel, as postsListTool names it
+              integrationName: integration.name,
+              platform: integration.providerIdentifier,
+              integrationPicture: integration.picture || null,
+              publishDate: dayjs.utc(post.date).format('YYYY-MM-DDTHH:mm:ss'),
+              type: post.type,
+              content: post.postsAndComments[0]?.content || '',
+              attachments: post.postsAndComments[0]?.attachments || [],
+            }))
+          );
         }
 
         return {

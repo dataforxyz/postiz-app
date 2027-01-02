@@ -127,7 +127,14 @@ function flattenMessage(raw: string): string {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
       parts.push(JSON.stringify(parsed));
-      for (const key of ['cause', 'failure', 'message', 'error', 'detail', 'errors']) {
+      for (const key of [
+        'cause',
+        'failure',
+        'message',
+        'error',
+        'detail',
+        'errors',
+      ]) {
         const val = (parsed as Record<string, unknown>)[key];
         if (typeof val === 'string') {
           parts.push(val);
@@ -229,13 +236,11 @@ export function enrichHttpExceptionBody(
     typeof body === 'string'
       ? { msg: body, message: body }
       : body && typeof body === 'object'
-        ? { ...(body as Record<string, unknown>) }
-        : { msg: 'Error' };
+      ? { ...(body as Record<string, unknown>) }
+      : { msg: 'Error' };
 
   const message =
-    String(
-      base.message ?? base.msg ?? base.error ?? 'Error'
-    ) || 'Error';
+    String(base.message ?? base.msg ?? base.error ?? 'Error') || 'Error';
 
   const structured =
     (base.error_class && base.error_code
@@ -267,7 +272,11 @@ export function buildAuthHttpException(
   httpStatus: number,
   integrationId?: string
 ): HttpException {
-  const body = enrichHttpExceptionBody({ msg: message, message }, httpStatus, integrationId);
+  const body = enrichHttpExceptionBody(
+    { msg: message, message },
+    httpStatus,
+    integrationId
+  );
   return new HttpException(body, httpStatus);
 }
 
@@ -309,6 +318,13 @@ type IntegrationHealthInput = {
 
 const NON_EXPIRING_PAGE_TOKEN_PROVIDERS = new Set(['facebook', 'instagram']);
 
+export function isNonExpiringPageToken(
+  provider: string,
+  inBetweenSteps: boolean
+) {
+  return !inBetweenSteps && NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider);
+}
+
 export function buildIntegrationAuthHealth(
   integration: IntegrationHealthInput
 ): IntegrationAuthHealth {
@@ -317,10 +333,8 @@ export function buildIntegrationAuthHealth(
   const missingToken = !integration.token?.trim();
   const refreshFailed = !!integration.refreshNeeded;
   const midConnect = !!integration.inBetweenSteps;
-  const isNonExpiringPageToken =
-    NON_EXPIRING_PAGE_TOKEN_PROVIDERS.has(provider) && !midConnect;
   const tokenExpiresAt =
-    !isNonExpiringPageToken && integration.tokenExpiration
+    !isNonExpiringPageToken(provider, midConnect) && integration.tokenExpiration
       ? new Date(integration.tokenExpiration)
       : null;
   const updatedAt = integration.updatedAt

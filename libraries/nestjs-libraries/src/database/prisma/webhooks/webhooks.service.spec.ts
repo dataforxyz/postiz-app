@@ -26,6 +26,32 @@ describe('WebhooksService authorization', () => {
     service = new WebhooksService(repository as any);
   });
 
+  it('rejects a Postiz destination on save and on test of a previously saved webhook', async () => {
+    const restore = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      FRONTEND_URL: 'https://example.com',
+    });
+    try {
+      const hook = {
+        name: 'test',
+        url: 'https://EXAMPLE.com:443/callback',
+        integrations: [],
+      };
+      repository.getWebhook.mockResolvedValue(hook);
+      const send = jest.spyOn(webhookTransport, 'sendJson');
+      await expect(
+        service.createWebhook('org-1', Role.ADMIN, hook)
+      ).rejects.toThrow('cannot point to Postiz itself');
+      await expect(
+        service.testWebhook('org-1', Role.ADMIN, 'hook-1')
+      ).rejects.toThrow('cannot point to Postiz itself');
+      expect(repository.createWebhook).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      restore.restore();
+    }
+  });
+
   it('enforces the management role in the service layer', async () => {
     await expect(
       service.createWebhook('org-1', Role.USER, {

@@ -27,8 +27,11 @@ export interface SelectedIntegrations {
 
 interface StoreState {
   editor: undefined | 'none' | 'normal' | 'markdown' | 'html';
+  inlineImages: boolean;
   loaded: boolean;
   date: dayjs.Dayjs;
+  // the other channels of an existing post, each with its own date
+  channelDates: Record<string, dayjs.Dayjs>;
   postComment: PostComment;
   dummy: boolean;
   repeater?: number;
@@ -112,6 +115,7 @@ interface StoreState {
   setTab: (tab: 0 | 1) => void;
   setHide: (hide: boolean) => void;
   setDate: (date: dayjs.Dayjs) => void;
+  setChannelDate: (integrationId: string, date: dayjs.Dayjs) => void;
   setRepeater: (repeater: number) => void;
   setTags: (tags: { label: string; value: string }[]) => void;
   setIsCreateSet: (isCreateSet: boolean) => void;
@@ -129,19 +133,25 @@ interface StoreState {
   setActivateExitButton?: (activateExitButton: boolean) => void;
   setDummy: (dummy: boolean) => void;
   setEditor: (editor: 'none' | 'normal' | 'markdown' | 'html') => void;
+  setInlineImages: (inlineImages: boolean) => void;
   setLoaded?: (loaded: boolean) => void;
   setChars: (id: string, chars: number) => void;
   chars: Record<string, number>;
+  // per channel, whether its links will be removed with its post settings
+  setStripLinks: (id: string, stripLinks: boolean) => void;
+  stripLinks: Record<string, boolean>;
   setComments: (comments: boolean | 'no-media') => void;
 }
 
 const initialState = {
   editor: undefined as undefined,
+  inlineImages: false,
   loaded: true,
   dummy: false,
   comments: true,
   activateExitButton: true,
   date: newDayjs(),
+  channelDates: {} as Record<string, dayjs.Dayjs>,
   postComment: PostComment.ALL,
   tags: [] as { label: string; value: string }[],
   totalChars: 0,
@@ -155,6 +165,7 @@ const initialState = {
   global: [] as Values[],
   internal: [] as Internal[],
   chars: {},
+  stripLinks: {},
 };
 
 export const useLaunchStore = create<StoreState>()((set) => ({
@@ -187,6 +198,7 @@ export const useLaunchStore = create<StoreState>()((set) => ({
             ? {
                 current: 'global',
                 editor: 'normal',
+                inlineImages: false,
               }
             : {}),
         };
@@ -533,6 +545,13 @@ export const useLaunchStore = create<StoreState>()((set) => ({
     set((state) => ({
       date,
     })),
+  setChannelDate: (integrationId: string, date: dayjs.Dayjs) =>
+    set((state) => ({
+      channelDates: {
+        ...state.channelDates,
+        [integrationId]: date,
+      },
+    })),
   setRepeater: (repeater: number) =>
     set((state) => ({
       repeater,
@@ -617,6 +636,10 @@ export const useLaunchStore = create<StoreState>()((set) => ({
     set((state) => ({
       editor,
     })),
+  setInlineImages: (inlineImages: boolean) =>
+    set((state) => ({
+      inlineImages,
+    })),
   setLoaded: (loaded: boolean) =>
     set((state) => ({
       loaded,
@@ -626,6 +649,13 @@ export const useLaunchStore = create<StoreState>()((set) => ({
       chars: {
         ...state.chars,
         [id]: chars,
+      },
+    })),
+  setStripLinks: (id: string, stripLinks: boolean) =>
+    set((state) => ({
+      stripLinks: {
+        ...state.stripLinks,
+        [id]: stripLinks,
       },
     })),
   setComments: (comments: boolean | 'no-media') =>

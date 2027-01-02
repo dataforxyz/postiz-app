@@ -8,7 +8,7 @@ import React, {
   useImperativeHandle,
   useMemo,
 } from 'react';
-import { useForm, FormProvider } from 'react-hook-form';
+import { useForm, useWatch, FormProvider } from 'react-hook-form';
 import { IsOptional } from 'class-validator';
 import { classValidatorResolver } from '@hookform/resolvers/class-validator';
 import { useLaunchStore } from '@gitroom/frontend/components/new-launch/store';
@@ -17,11 +17,17 @@ import { GeneralPreviewComponent } from '@gitroom/frontend/components/launches/g
 import { IntegrationContext } from '@gitroom/frontend/components/launches/helpers/use.integration';
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { useFetch } from '@gitroom/helpers/utils/custom.fetch';
+import { useVariables } from '@gitroom/react/helpers/variable.context';
+import type { Integrations } from '@gitroom/frontend/components/launches/calendar.context';
 import useSWR from 'swr';
 import { InternalChannels } from '@gitroom/frontend/components/launches/internal.channels';
+import { AutomationSelect } from '@gitroom/frontend/components/launches/automation.select.component';
+import { useAutomationTypes } from '@gitroom/frontend/components/automations/use.automations';
 import { createPortal } from 'react-dom';
 import clsx from 'clsx';
 import SafeImage from '@gitroom/react/helpers/safe.image';
+import { PlatformIcon } from '@gitroom/frontend/components/ui/platform.icon.component';
+import { useMediaSettingsValues } from '@gitroom/frontend/components/new-launch/media.settings.section';
 
 class Empty {
   @IsOptional()
@@ -37,8 +43,16 @@ interface CharacterCondition {
   maximumCharacters: number;
 }
 
+type CommentMode = boolean | 'no-media';
+
 export const withProvider = function <T extends object>(params: {
-  comments?: boolean | 'no-media';
+  comments?:
+    | CommentMode
+    | ((
+        variables: ReturnType<typeof useVariables>,
+        channel?: Integrations
+      ) => CommentMode);
+  rootOnlyWhenCommentsDisabled?: boolean;
   postComment: PostComment;
   minimumCharacters: CharacterCondition[];
   SettingsComponent: FC<{
@@ -49,6 +63,8 @@ export const withProvider = function <T extends object>(params: {
   }>;
   dto?: any;
   maximumCharacters?: number | ((settings: any) => number);
+  inlineImages?: boolean | ((values: any) => boolean);
+  stripLinks?: boolean | ((values: any) => boolean);
 }) {
   const {
     postComment,
@@ -61,6 +77,7 @@ export const withProvider = function <T extends object>(params: {
   const Wrapped = forwardRef((props: { id: string }, ref) => {
     const t = useT();
     const fetch = useFetch();
+    const variables = useVariables();
     const {
       current,
       selectedIntegration,
@@ -75,13 +92,15 @@ export const withProvider = function <T extends object>(params: {
       allIntegrations,
       setPostComment,
       setEditor,
+      setInlineImages,
+      setStripLinks,
       dummy,
       setChars,
       setComments,
       setHide,
     } = useLaunchStore(
       useShallow((state) => ({
-        date: state.date,
+        date: state.channelDates[props.id] || state.date,
         tab: state.tab,
         global: state.global,
         dummy: state.dummy,
@@ -97,6 +116,8 @@ export const withProvider = function <T extends object>(params: {
         setTotalChars: state.setTotalChars,
         setPostComment: state.setPostComment,
         setEditor: state.setEditor,
+        setInlineImages: state.setInlineImages,
+        setStripLinks: state.setStripLinks,
         setChars: state.setChars,
         selectedIntegration: state.selectedIntegrations.find(
           (p) => p.integration.id === props.id
@@ -104,6 +125,10 @@ export const withProvider = function <T extends object>(params: {
       }))
     );
 
+    const comments =
+      typeof params.comments === 'function'
+        ? params.comments(variables, selectedIntegration?.integration)
+        : params.comments ?? true;
     useEffect(() => {
       if (!setTotalChars) {
         return;
@@ -125,12 +150,11 @@ export const withProvider = function <T extends object>(params: {
         setPostComment(PostComment.ALL);
         setTotalChars(0);
         setEditor('normal');
+        setInlineImages(false);
       }
 
       if (current) {
-        setComments(
-          typeof params.comments === 'undefined' ? true : params.comments
-        );
+        setComments(comments);
         setEditor(selectedIntegration?.integration.editor);
         setPostComment(postComment);
         setTotalChars(
@@ -143,7 +167,11 @@ export const withProvider = function <T extends object>(params: {
               )
         );
       }
-    }, [justCurrent, current, isGlobal, setTotalChars]);
+    }, [justCurrent, current, isGlobal, setTotalChars, comments]);
+
+    const hasMediaSettings = useMediaSettingsValues().some(
+      (p) => p.media?.length
+    );
 
     const getInternalPlugs = useCallback(async () => {
       return (
@@ -160,13 +188,21 @@ export const withProvider = function <T extends object>(params: {
       }
     );
 
-    const value = useMemo(() => {
-      if (internal?.integrationValue?.length) {
-        return internal.integrationValue;
-      }
+    // the platform can answer the comments of the post with an automation
+    const { data: automationTypes } = useAutomationTypes();
+    const hasAutomations = !!automationTypes?.some(
+      (p) => p.identifier === selectedIntegration.integration.identifier
+    );
 
-      return global;
-    }, [internal, global, isGlobal]);
+    const value = useMemo(() => {
+      const entries = internal?.integrationValue?.length
+        ? internal.integrationValue
+        : global;
+      // Keep the full thread editable and available to the other channels.
+      return params.rootOnlyWhenCommentsDisabled && !comments
+        ? entries.slice(0, 1)
+        : entries;
+    }, [internal, global, comments]);
 
     const form = useForm({
       resolver: classValidatorResolver(dto || Empty),
@@ -177,6 +213,35 @@ export const withProvider = function <T extends object>(params: {
       criteriaMode: 'all',
       reValidateMode: 'onChange',
     });
+
+    // the post settings can turn inline images on, like an X article, and keep
+    // the links a channel strips from its other posts
+    const values = useWatch({
+      control: form.control,
+      disabled:
+        typeof params.inlineImages !== 'function' &&
+        typeof params.stripLinks !== 'function',
+    });
+    const inlineImages =
+      typeof params.inlineImages === 'function'
+        ? params.inlineImages(values)
+        : !!params.inlineImages;
+    useEffect(() => {
+      if (current) {
+        setInlineImages(inlineImages);
+      }
+    }, [current, inlineImages]);
+
+    // every channel tells if its links will be removed, the global editor
+    // warns about all of them
+    const stripLinks =
+      !!selectedIntegration?.integration?.stripLinks &&
+      (typeof params.stripLinks === 'function'
+        ? params.stripLinks(values)
+        : params.stripLinks ?? true);
+    useEffect(() => {
+      setStripLinks(props.id, stripLinks);
+    }, [stripLinks]);
 
     useImperativeHandle(
       ref,
@@ -199,14 +264,6 @@ export const withProvider = function <T extends object>(params: {
                       selectedIntegration.integration.additionalSettings || '[]'
                     )
                   ),
-            fix: () => {
-              setCurrent(props.id);
-              setHide(true);
-            },
-            preview: () => {
-              setCurrent(props.id);
-              setHide(true);
-            },
           };
         },
         getValues: () => {
@@ -219,6 +276,17 @@ export const withProvider = function <T extends object>(params: {
         },
         trigger: () => {
           return form.trigger();
+        },
+        // a save that failed on this channel brings it into view, with its
+        // settings showing what is wrong
+        fix: () => {
+          setCurrent(props.id);
+          setHide(true);
+          form.trigger();
+        },
+        preview: () => {
+          setCurrent(props.id);
+          setHide(true);
         },
       }),
       [value]
@@ -286,9 +354,11 @@ export const withProvider = function <T extends object>(params: {
                   }
                 />
               ))}
-            {(SettingsComponent || !!data?.internalPlugs?.length) &&
+            {(SettingsComponent ||
+              !!data?.internalPlugs?.length ||
+              hasAutomations) &&
               createPortal(
-                <div data-id={props.id} className={isGlobal ? 'bg-newSettings pb-[12px] px-[12px]' : 'hidden bg-newSettings px-[12px] pb-[12px]'}>
+                <div data-id={props.id} className={isGlobal ? 'bg-newSettings pb-[12px] px-[12px] mobile:bg-transparent mobile:px-[16px]' : 'hidden bg-newSettings px-[12px] pb-[12px] mobile:bg-transparent mobile:px-[16px]'}>
                   {isGlobal && (
                     <style>{`#wrapper-settings {display: flex !important} #social-empty {display: block !important;}`}</style>
                   )}
@@ -302,18 +372,20 @@ export const withProvider = function <T extends object>(params: {
                           className="min-w-[42px] min-h-[42px] w-[42px] h-[42px] rounded-full"
                           src={selectedIntegration?.integration.picture}
                         />
-                        <SafeImage
-                          alt={selectedIntegration?.integration.identifier}
-                          width={16}
-                          height={16}
-                          className="rounded-[16px] min-w-[16px] min-h-[16px] w-[16px] h-[16px] absolute bottom-0 end-0"
-                          src={`/icons/platforms/${selectedIntegration?.integration.identifier}.png`}
+                        <PlatformIcon
+                          identifier={selectedIntegration?.integration.identifier}
+                          size={16}
+                          channel={selectedIntegration?.integration.internalId}
+                          className="absolute bottom-0 end-0"
+                          iconClassName="rounded-[16px] min-w-[16px] min-h-[16px] w-[16px] h-[16px]"
+                          markClassName="-mb-[4px] -me-[8px] bg-newSettings"
                         />
                       </div>
                       <div className="text-[20px]">{selectedIntegration?.integration.name}</div>
                     </div>
                   )}
-                  <SettingsComponent />
+                  {SettingsComponent && <SettingsComponent />}
+                  {hasAutomations && !dummy && <AutomationSelect />}
                   {!!data?.internalPlugs?.length && !dummy && (
                     <InternalChannels plugs={data?.internalPlugs} />
                   )}
@@ -323,6 +395,8 @@ export const withProvider = function <T extends object>(params: {
               )}
             {current &&
               !SettingsComponent &&
+              !hasMediaSettings &&
+              !hasAutomations &&
               createPortal(
                 <style>{`#wrapper-settings {display: none !important;} #social-empty {display: block !important;}`}</style>,
                 document.querySelector('#social-settings') ||

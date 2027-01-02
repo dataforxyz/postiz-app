@@ -15,8 +15,10 @@ const DNS_TIMEOUT_MS = 5_000;
 const BLOCKED_IPV4_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0x00000000, 8], // 0.0.0.0/8 (current network)
   [0x0a000000, 8], // 10.0.0.0/8 (private)
+  [0x2276e000, 20], // 34.118.224.0/20 (GKE services)
   [0x64400000, 10], // 100.64.0.0/10 (shared address space)
   [0x7f000000, 8], // 127.0.0.0/8 (loopback)
+  [0xa83f8110, 32], // 168.63.129.16 (Azure platform endpoint)
   [0xa9fe0000, 16], // 169.254.0.0/16 (link-local and metadata)
   [0xac100000, 12], // 172.16.0.0/12 (private)
   [0xc0000000, 24], // 192.0.0.0/24 (IETF protocol assignments)
@@ -31,20 +33,12 @@ const BLOCKED_IPV4_RANGES: ReadonlyArray<readonly [number, number]> = [
 ];
 
 const BLOCKED_IPV6_RANGES: ReadonlyArray<readonly [bigint, number]> = [
-  [ipv6ToBigInt('::'), 128], // unspecified
-  [ipv6ToBigInt('::1'), 128], // loopback
-  [ipv6ToBigInt('64:ff9b::'), 96], // IPv4/IPv6 translation
-  [ipv6ToBigInt('64:ff9b:1::'), 48], // local-use translation
-  [ipv6ToBigInt('100::'), 64], // discard-only
   [ipv6ToBigInt('2001::'), 23], // IETF special-purpose space
   [ipv6ToBigInt('2001:db8::'), 32], // documentation
   [ipv6ToBigInt('2002::'), 16], // deprecated 6to4
+  [ipv6ToBigInt('2600:2d00:0:4::'), 64], // GKE services
+  [ipv6ToBigInt('3ffe::'), 16], // retired 6bone allocation
   [ipv6ToBigInt('3fff::'), 20], // documentation
-  [ipv6ToBigInt('5f00::'), 16], // segment-routing SIDs
-  [ipv6ToBigInt('fc00::'), 7], // unique-local
-  [ipv6ToBigInt('fe80::'), 10], // link-local
-  [ipv6ToBigInt('fec0::'), 10], // deprecated site-local/reserved
-  [ipv6ToBigInt('ff00::'), 8], // multicast
 ];
 
 export type WebhookDnsRecord = { address: string; family: number };
@@ -126,7 +120,7 @@ export function isBlockedIPv6(ip: string): boolean {
     return true;
   }
 
-  // IPv4-mapped IPv6 has the first 80 bits zero and the next 16 bits set.
+  // Only IPv4-mapped addresses and global unicast can be public destinations.
   if (value >> BigInt(32) === BigInt(0xffff)) {
     const ipv4 = Number(value & BigInt(0xffffffff)) >>> 0;
     return BLOCKED_IPV4_RANGES.some(([network, prefix]) =>
@@ -134,8 +128,7 @@ export function isBlockedIPv6(ip: string): boolean {
     );
   }
 
-  // Deprecated IPv4-compatible addresses can reach IPv4 destinations too.
-  if (value >> BigInt(32) === BigInt(0)) return true;
+  if (value >> BigInt(125) !== BigInt(1)) return true; // 2000::/3
 
   return BLOCKED_IPV6_RANGES.some(([network, prefix]) =>
     isInIpv6Cidr(value, network, prefix)
@@ -269,6 +262,29 @@ export function redactWebhookDestination(value: string): string {
   }
 }
 
+// The addresses this Postiz answers on. Exact hosts (with their port) and not
+// the whole domain: self-hosters run n8n and the like next to Postiz.
+export function isOwnUrl(value: unknown): boolean {
+  const host = (url?: unknown) => {
+    try {
+      const parsed = new URL(String(url));
+      return `${parsed.hostname.replace(/\.$/, '')}:${parsed.port}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const target = host(value);
+  return (
+    !!target &&
+    [
+      process.env.FRONTEND_URL,
+      process.env.NEXT_PUBLIC_BACKEND_URL,
+      process.env.MCP_URL,
+    ].some((url) => host(url) === target)
+  );
+}
+
 @ValidatorConstraint({ name: 'IsSafeWebhookUrl', async: true })
 export class IsSafeWebhookUrlConstraint
   implements ValidatorConstraintInterface
@@ -289,6 +305,28 @@ export function IsSafeWebhookUrl(validationOptions?: ValidationOptions) {
       propertyName,
       options: validationOptions,
       validator: IsSafeWebhookUrlConstraint,
+    });
+  };
+}
+
+@ValidatorConstraint({ name: 'IsNotOwnUrl' })
+export class IsNotOwnUrlConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown, _args: ValidationArguments): boolean {
+    return !isOwnUrl(value);
+  }
+
+  defaultMessage(_args: ValidationArguments): string {
+    return 'URL cannot be an address of Postiz itself';
+  }
+}
+
+export function IsNotOwnUrl(validationOptions?: ValidationOptions) {
+  return function (object: object, propertyName: string) {
+    registerDecorator({
+      target: object.constructor,
+      propertyName,
+      options: validationOptions,
+      validator: IsNotOwnUrlConstraint,
     });
   };
 }

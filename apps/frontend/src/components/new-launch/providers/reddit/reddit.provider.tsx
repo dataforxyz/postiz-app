@@ -20,6 +20,9 @@ import { deleteDialog } from '@gitroom/react/helpers/delete.dialog';
 import SafeImage from '@gitroom/react/helpers/safe.image';
 import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import { useFormatting } from '@gitroom/frontend/components/launches/helpers/use.formatting';
+import { sanitizePostContent } from '@gitroom/helpers/utils/sanitize.post.content';
+import { GeneralPreviewComponent } from '@gitroom/frontend/components/launches/general.preview.component';
+import { LinkPreviewCard } from '@gitroom/frontend/components/new-launch/providers/link.preview.card';
 const RenderRedditComponent: FC<{
   type: string;
   images?: Array<{
@@ -37,7 +40,10 @@ const RenderRedditComponent: FC<{
     case 'self':
       return (
         <div
-          dangerouslySetInnerHTML={{ __html: firstPost?.content }}
+          dir="auto"
+          dangerouslySetInnerHTML={{
+            __html: sanitizePostContent(firstPost?.content),
+          }}
           style={{
             whiteSpace: 'pre-wrap',
             fontSize: '14px',
@@ -139,7 +145,10 @@ const RedditPreview: FC = (props) => {
                         {integration?.name}
                       </div>
                       <div
-                        dangerouslySetInnerHTML={{ __html: p.text }}
+                        dir="auto"
+                        dangerouslySetInnerHTML={{
+                          __html: sanitizePostContent(p.text),
+                        }}
                         style={{
                           whiteSpace: 'pre-wrap',
                         }}
@@ -152,6 +161,21 @@ const RedditPreview: FC = (props) => {
           </div>
         ))}
     </div>
+  );
+};
+const RedditLinkPreview: FC<{ maximumCharacters?: number }> = (props) => {
+  const { value } = useIntegration();
+  const settings = useWatch({ name: 'subreddit' }) as
+    | Array<RedditSettingsValueDto>
+    | undefined;
+  const url = value?.[0]?.image?.length
+    ? undefined
+    : settings?.find((p) => p?.value?.type === 'link')?.value?.url;
+  return (
+    <GeneralPreviewComponent
+      {...props}
+      firstPostCard={<LinkPreviewCard url={url} variant="reddit" />}
+    />
   );
 };
 const RedditSettings: FC = () => {
@@ -212,7 +236,7 @@ export default withProvider({
   postComment: PostComment.POST,
   minimumCharacters: [],
   SettingsComponent: RedditSettings,
-  CustomPreviewComponent: undefined,
+  CustomPreviewComponent: RedditLinkPreview,
   dto: RedditSettingsDto,
   maximumCharacters: 10000,
 });

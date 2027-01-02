@@ -11,11 +11,12 @@ import { CodesService } from '@gitroom/nestjs-libraries/services/codes.service';
 import { PublicIntegrationsController } from '@gitroom/backend/public-api/routes/v1/public.integrations.controller';
 import { PublicAuthMiddleware } from '@gitroom/backend/services/auth/public.auth.middleware';
 import { ScopeGuard } from '@gitroom/backend/services/auth/permissions/scope.guard';
+import { SuperAdminGuard } from '@gitroom/backend/services/auth/super.admin.guard';
 
 const authenticatedController = [PublicIntegrationsController];
 @Module({
   imports: [UploadModule],
-  controllers: [...authenticatedController],
+  controllers: process.env.MCP_ONLY ? [] : [...authenticatedController],
   providers: [
     AuthService,
     StripeService,
@@ -26,6 +27,7 @@ const authenticatedController = [PublicIntegrationsController];
     CodesService,
     IntegrationManager,
     ScopeGuard,
+    SuperAdminGuard,
   ],
   get exports() {
     return [...this.imports, ...this.providers];

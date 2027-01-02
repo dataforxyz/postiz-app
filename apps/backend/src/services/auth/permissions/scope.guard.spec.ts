@@ -1,69 +1,74 @@
 import { ForbiddenException } from '@nestjs/common';
-import { ScopeGuard } from './scope.guard';
+import { Reflector } from '@nestjs/core';
+import { RequestTokenScopes } from '../token-scopes';
+import {
+  RequiresOrgWideToken,
+  RequiresTokenPermission,
+  ScopeGuard,
+} from './scope.guard';
+
+class Routes {
+  @RequiresTokenPermission('read')
+  read() {}
+
+  @RequiresTokenPermission('write')
+  write() {}
+
+  @RequiresOrgWideToken()
+  @RequiresTokenPermission('read')
+  listMedia() {}
+
+  @RequiresOrgWideToken()
+  orgWide() {}
+}
 
 describe('ScopeGuard', () => {
-  const reflector = {
-    getAllAndOverride: jest.fn(),
+  const guard = new ScopeGuard(new Reflector());
+  const canActivate = (method: keyof Routes, tokenScopes: RequestTokenScopes) =>
+    guard.canActivate({
+      getHandler: () => Routes.prototype[method],
+      getClass: () => Routes,
+      switchToHttp: () => ({ getRequest: () => ({ tokenScopes }) }),
+    } as any);
+  const restricted: RequestTokenScopes = {
+    permissions: ['read'],
+    integrationIds: ['integration-a'],
   };
 
-  let guard: ScopeGuard;
-
-  beforeEach(() => {
-    jest.clearAllMocks();
-    guard = new ScopeGuard(reflector as any);
-  });
-
-  it('allows legacy tokens with no scopes', () => {
-    reflector.getAllAndOverride.mockReturnValue('write');
-
-    const canActivate = guard.canActivate({
-      getHandler: jest.fn(),
-      getClass: jest.fn(),
-      switchToHttp: () => ({
-          getRequest: () => ({
-          tokenScopes: null as any,
-          }),
-      }),
-    } as any);
-
-    expect(canActivate).toBe(true);
+  it('allows legacy keys with no scopes', () => {
+    expect(canActivate('write', null)).toBe(true);
+    expect(canActivate('listMedia', null)).toBe(true);
   });
 
   it('rejects writes for read-only scoped tokens', () => {
-    reflector.getAllAndOverride.mockReturnValue('write');
+    expect(() => canActivate('write', restricted)).toThrow(ForbiddenException);
+  });
 
+  it('denies an empty intersection even when the permission matches', () => {
     expect(() =>
-      guard.canActivate({
-        getHandler: jest.fn(),
-        getClass: jest.fn(),
-        switchToHttp: () => ({
-          getRequest: () => ({
-            tokenScopes: {
-              permissions: ['read'],
-              integrationIds: ['integration-a'],
-            },
-          }),
-        }),
-      } as any)
+      canActivate('read', { permissions: ['read'], integrationIds: [] })
     ).toThrow(ForbiddenException);
   });
 
   it('allows reads for read-only scoped tokens', () => {
-    reflector.getAllAndOverride.mockReturnValue('read');
+    expect(canActivate('read', restricted)).toBe(true);
+  });
 
-    const canActivate = guard.canActivate({
-      getHandler: jest.fn(),
-      getClass: jest.fn(),
-      switchToHttp: () => ({
-        getRequest: () => ({
-          tokenScopes: {
-            permissions: ['read'],
-            integrationIds: ['integration-a'],
-          },
-        }),
-      }),
-    } as any);
+  it('denies restricted tokens on organization-wide routes even without a permission annotation', () => {
+    expect(() => canActivate('listMedia', restricted)).toThrow(
+      ForbiddenException
+    );
+    expect(() => canActivate('orgWide', restricted)).toThrow(
+      ForbiddenException
+    );
+  });
 
-    expect(canActivate).toBe(true);
+  it('requires the declared permission on organization-wide tokens', () => {
+    expect(
+      canActivate('listMedia', { permissions: ['read'], integrationIds: null })
+    ).toBe(true);
+    expect(() =>
+      canActivate('listMedia', { permissions: ['write'], integrationIds: null })
+    ).toThrow(ForbiddenException);
   });
 });

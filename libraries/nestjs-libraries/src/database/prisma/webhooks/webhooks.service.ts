@@ -8,6 +8,7 @@ import { Role } from '@prisma/client';
 import { WebhooksRepository } from '@gitroom/nestjs-libraries/database/prisma/webhooks/webhooks.repository';
 import { WebhooksDto } from '@gitroom/nestjs-libraries/dtos/webhooks/webhooks.dto';
 import {
+  isOwnUrl,
   normalizeWebhookUrl,
   redactWebhookDestination,
   resolveWebhookAddresses,
@@ -96,7 +97,14 @@ export class WebhooksService {
   async testWebhook(orgId: string, role: Role, id: string) {
     this.assertCanManage(role);
     const webhook = await this.getOwnedWebhookOrThrow(orgId, id);
+    this.assertExternalDestination(webhook.url);
     return webhookTransport.sendJson(webhook.url, WEBHOOK_TEST_PAYLOAD);
+  }
+
+  private assertExternalDestination(url: string) {
+    if (isOwnUrl(url)) {
+      throw new BadRequestException('Webhook URL cannot point to Postiz itself');
+    }
   }
 
   private assertCanManage(role: Role) {
@@ -112,6 +120,7 @@ export class WebhooksService {
   }
 
   private async validateBody(orgId: string, body: WebhooksDto) {
+    this.assertExternalDestination(body.url);
     let normalizedUrl: string;
     try {
       normalizedUrl = normalizeWebhookUrl(body.url);

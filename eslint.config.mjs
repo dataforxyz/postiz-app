@@ -6,6 +6,7 @@ const eslintConfig = [
     ignores: ['node_modules/**'],
   },
   {
+    settings: { next: { rootDir: 'apps/frontend/' } },
     rules: {
       'react/no-unescaped-entities': 'off',
       '@typescript-eslint/no-explicit-any': 'off',

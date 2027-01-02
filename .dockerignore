@@ -21,3 +21,17 @@ dist
 .git
 .github
 reports
+.env
+.env.*
+**/.env
+**/.env.*
+.secrets
+runtime
+**/dist
+**/coverage
+**/*.tsbuildinfo
+apps/extension/extension.zip
+apps/frontend/public/g.js
+apps/frontend/public/f.js
+apps/frontend/public/l.js
+apps/frontend/public/x.js

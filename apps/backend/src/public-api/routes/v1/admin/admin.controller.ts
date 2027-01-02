@@ -21,7 +21,7 @@ import {
 import { IntegrationCapabilities } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.capabilities';
 
 /**
- * Instance-admin API for operator tooling. Mounted at /public/v1/admin.
+ * Instance-admin API for operator tooling. Mounted at /admin.
  *
  * Authenticated by `InstanceAdminAuthMiddleware` (bearer against
  * INSTANCE_ADMIN_KEY env var). Callers act across all orgs; no user
@@ -43,6 +43,13 @@ export class AdminController {
     private _apiTokenService: ApiTokenService,
     private _integrationManager: IntegrationManager
   ) {}
+
+  private async requireActiveOrg(orgId: string) {
+    const org = await this._orgService.getOrgById(orgId);
+    if (!org || org.deletedAt) {
+      throw new NotFoundException('Organization not found');
+    }
+  }
 
   /**
    * Returns the static posting-capability shape for every registered
@@ -180,10 +187,7 @@ export class AdminController {
       throw new BadRequestException('role must be USER or ADMIN');
     }
 
-    // Verify the org exists — cleaner 404 than letting the FK error
-    // surface from deep in Prisma.
-    const existing = await this._orgService.getOrgById(orgId);
-    if (!existing) throw new NotFoundException('Organization not found');
+    await this.requireActiveOrg(orgId);
 
     const result = await this._orgService.adminAddUserToOrg(
       orgId,
@@ -200,14 +204,15 @@ export class AdminController {
     @Param('orgId') orgId: string,
     @Param('userId') userId: string
   ) {
-    const existing = await this._orgService.getOrgById(orgId);
-    if (!existing) throw new NotFoundException('Organization not found');
+    await this.requireActiveOrg(orgId);
 
     try {
       await this._orgService.adminRemoveUserFromOrg(orgId, userId);
     } catch (err: any) {
       if (err?.code === 'P2025') {
-        throw new NotFoundException('User is not a member of this organization');
+        throw new NotFoundException(
+          'User is not a member of this organization'
+        );
       }
       throw err;
     }
@@ -225,19 +230,22 @@ export class AdminController {
     }
   ) {
     const email =
-      body.email !== undefined
-        ? body.email.trim().toLowerCase()
-        : undefined;
+      body.email !== undefined ? body.email.trim().toLowerCase() : undefined;
     const role = body.role;
 
     if (email === undefined && role === undefined) {
-      throw new BadRequestException('at least one of email or role is required');
+      throw new BadRequestException(
+        'at least one of email or role is required'
+      );
     }
 
     if (role !== undefined && role !== 'USER' && role !== 'ADMIN') {
       throw new BadRequestException('role must be USER or ADMIN');
     }
 
+    if (body.orgId) {
+      await this.requireActiveOrg(body.orgId);
+    }
     try {
       const result = await this._orgService.adminUpdateUser(
         userId,
@@ -256,8 +264,7 @@ export class AdminController {
 
   @Get('/orgs/:orgId/users')
   async listOrgUsers(@Param('orgId') orgId: string) {
-    const existing = await this._orgService.getOrgById(orgId);
-    if (!existing) throw new NotFoundException('Organization not found');
+    await this.requireActiveOrg(orgId);
 
     return this._orgService.adminListOrgUsers(orgId);
   }
@@ -272,8 +279,7 @@ export class AdminController {
       integrationIds?: string[] | null;
     }
   ) {
-    const existing = await this._orgService.getOrgById(orgId);
-    if (!existing) throw new NotFoundException('Organization not found');
+    await this.requireActiveOrg(orgId);
 
     const name = (body.name || '').trim();
     if (!name) {

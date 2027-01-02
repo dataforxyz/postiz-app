@@ -66,9 +66,12 @@ export async function readRefreshedTokens(response: Response): Promise<any> {
 }
 
 export function throwGoogleRefreshError(err: any): never {
-  throw err?.response
-    ? tokenRefreshError(err.response.status, err.response.data)
-    : err;
+  if (!err?.response) {
+    throw err;
+  }
+  const wrapped = tokenRefreshError(err.response.status, err.response.data);
+  (wrapped as any).response = err.response;
+  throw wrapped;
 }
 
 // Threads refreshes through SocialAbstract.fetch, which has read the response

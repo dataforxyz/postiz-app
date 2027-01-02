@@ -10,12 +10,15 @@ export const UserContext = createContext<
   | undefined
   | (User & {
       orgId: string;
+      orgName: string;
       tier: PricingInnerInterface;
       publicApi: string;
       role: 'USER' | 'ADMIN' | 'SUPERADMIN';
       totalChannels: number;
       isLifetime?: boolean;
       impersonate: boolean;
+      canSendDeletionLink?: boolean;
+      canPurgeAccount?: boolean;
       allowTrial: boolean;
       isTrailing: boolean;
       streakSince: string | null;

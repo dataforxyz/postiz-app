@@ -24,6 +24,65 @@ describe('postiz-auth-contract', () => {
     );
   });
 
+  const invalidMedia = JSON.stringify({
+    error: { type: 'OAuthException', code: 100, message: 'Invalid media' },
+  });
+
+  it.each([
+    invalidMedia,
+    '[bad_body] ' + invalidMedia,
+    '[bad_body] OAuthException code 100 Invalid media',
+    JSON.stringify({
+      cause: {
+        type: 'bad_body',
+        details: [{ identifier: 'instagram', json: invalidMedia }],
+      },
+    }),
+  ])(
+    'keeps a Meta validation failure as the original post error (%s)',
+    (message) => {
+      expect(isPlatformOAuthMessage(message)).toBe(false);
+      expect(enrichPostErrorField(message, 'int-1')).toBe(message);
+      expect(classifyPostizAuthError({ message, httpStatus: 400 })).toBeNull();
+      expect(enrichHttpExceptionBody({ msg: message }, 400, 'int-1')).toEqual({
+        msg: message,
+        http_status: 400,
+      });
+    }
+  );
+
+  it.each([
+    '{"error":{"type":"OAuthException","code":190,"error_subcode":100}}',
+    '{"error":{"type":"OAuthException","code":100,"message":"Error validating access token"}}',
+    JSON.stringify({
+      type: 'refresh_token',
+      details: [{ json: invalidMedia }],
+    }),
+  ])('preserves explicit authorization failures (%s)', (message) => {
+    expect(enrichPostErrorField(message, 'int-1')).toEqual(
+      expect.objectContaining({
+        raw: message,
+        error_class: 'platform_oauth',
+        error_code: expect.any(String),
+        message,
+        msg: message,
+        http_status: 401,
+        integration_id: 'int-1',
+      })
+    );
+  });
+
+  it('keeps the existing code for an expired Meta session', () => {
+    const message =
+      '{"error":{"type":"OAuthException","code":190,"error_subcode":463}}';
+    expect(classifyPostizAuthError({ message, httpStatus: 400 })).toMatchObject(
+      {
+        error_code: 'META_TOKEN_EXPIRED',
+        error_class: 'platform_oauth',
+      }
+    );
+  });
+
   it('classifies bare 401 as org_api_key', () => {
     const result = classifyPostizAuthError({
       message: 'Invalid API key',
