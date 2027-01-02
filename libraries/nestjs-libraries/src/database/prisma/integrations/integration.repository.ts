@@ -252,6 +252,8 @@ export class IntegrationRepository {
           ]),
         }
       : {};
+    // Platforms may leave it out when the stored one is still valid.
+    const newRefreshToken = refreshToken ? { refreshToken } : {};
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -296,7 +298,7 @@ export class IntegrationRepository {
         profile: username,
         providerIdentifier: provider,
         token,
-        refreshToken,
+        ...newRefreshToken,
         ...(expiresIn
           ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
           : {}),
@@ -327,7 +329,7 @@ export class IntegrationRepository {
         },
         data: {
           token,
-          refreshToken,
+          ...newRefreshToken,
           refreshNeeded: false,
           ...(expiresIn
             ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }

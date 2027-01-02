@@ -204,6 +204,46 @@ describe('TiktokProvider OAuth scopes', () => {
     expect(result.username).toBeUndefined();
   });
 
+  it.each([
+    [3600, 3600],
+    ['86400', 86400],
+    [undefined, 7200],
+    [null, 7200],
+    [0, 7200],
+    [-5, 7200],
+    ['soon', 7200],
+  ])(
+    'turns an expires_in of %p into a token lifetime of %i seconds',
+    async (expires_in, lifetime) => {
+      const provider = new TiktokProvider();
+      const answers = () =>
+        jest
+          .spyOn(global, 'fetch')
+          .mockResolvedValueOnce(
+            jsonResponse({
+              access_token: 'access-token',
+              refresh_token: 'refresh-token',
+              scope: 'user.info.basic,video.upload,video.publish',
+              expires_in,
+            })
+          )
+          .mockResolvedValueOnce(
+            jsonResponse({ data: { user: { open_id: 'open-id' } } })
+          );
+
+      answers();
+      await expect(
+        provider.authenticate({ code: 'code', codeVerifier: 'verifier' })
+      ).resolves.toMatchObject({ expiresIn: lifetime });
+
+      answers();
+      await expect(provider.refreshToken('old')).resolves.toMatchObject({
+        refreshToken: 'refresh-token',
+        expiresIn: lifetime,
+      });
+    }
+  );
+
   it('requests username only when the profile scope is configured', async () => {
     process.env.TIKTOK_OAUTH_SCOPES =
       'user.info.basic,video.upload,video.publish,user.info.profile';

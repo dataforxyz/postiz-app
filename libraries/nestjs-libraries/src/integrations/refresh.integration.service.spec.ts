@@ -43,6 +43,54 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
     }) as any;
 
   describe('IntegrationRepository atomic transition guards', () => {
+    it('createOrUpdateIntegration keeps the stored refresh token when there is no new one', async () => {
+      const model = {
+        upsert: jest.fn().mockResolvedValue({ id: 'int-1' }),
+        findFirst: jest.fn().mockResolvedValue({ rootInternalId: 'member' }),
+        updateMany: jest.fn(),
+      };
+      const repository = new IntegrationRepository(
+        { model: { integration: model } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+      const save = async (refreshToken?: string) => {
+        await repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          'page-1',
+          'linkedin-page',
+          'token-B',
+          refreshToken,
+          3600
+        );
+        const { create, update } = model.upsert.mock.lastCall[0];
+        return [create, update, model.updateMany.mock.lastCall[0].data];
+      };
+
+      for (const data of await save('refresh-B')) {
+        expect(data).toMatchObject({
+          token: 'token-B',
+          refreshToken: 'refresh-B',
+        });
+      }
+
+      for (const missing of [undefined, '']) {
+        const [create, update, siblings] = await save(missing);
+        expect(create.refreshToken).toBe('');
+        expect(update).not.toHaveProperty('refreshToken');
+        expect(siblings).not.toHaveProperty('refreshToken');
+        expect(update.token).toBe('token-B');
+      }
+    });
+
     it('saveRefreshedTokens only replaces the old tokens and keeps the reconnect step', async () => {
       const updateMany = jest.fn().mockResolvedValue({ count: 1 });
       const repository = new IntegrationRepository(
