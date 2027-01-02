@@ -199,7 +199,14 @@ export class RefreshIntegrationService {
       integration.providerIdentifier,
       refresh.accessToken,
       refresh.refreshToken,
-      refresh.expiresIn
+      refresh.expiresIn,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      // Another admin may have reconnected the page in the meantime.
+      integration.rootInternalId || integration.internalId
     );
 
     return refresh;

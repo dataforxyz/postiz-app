@@ -99,6 +99,7 @@ export class NoAuthIntegrationsController {
       await ioRedis.del(`redirect:${body.state}`);
     }
 
+    let reconnectedBy: string | undefined;
     const {
       error,
       accessToken,
@@ -135,13 +136,23 @@ export class NoAuthIntegrationsController {
 
         if (refresh && integrationProvider.reConnect) {
           console.log('reconnect');
+          // Without it, we can't tell whose tokens these are.
+          if (!auth.id) {
+            throw new Error('The platform did not say who logged in');
+          }
           try {
             const newAuth = await integrationProvider.reConnect(
               auth.id,
               refresh,
               auth.accessToken
             );
-            return res({ ...newAuth, refreshToken: body.refresh });
+            // reConnect only looks up the page, so these come from the login.
+            reconnectedBy = String(auth.id);
+            return res({
+              ...newAuth,
+              refreshToken: auth.refreshToken,
+              expiresIn: auth.expiresIn,
+            });
           } catch (err: any) {
             return res({
               error: err.message,
@@ -257,7 +268,8 @@ export class NoAuthIntegrationsController {
           ? AuthService.fixedEncryption(
               Buffer.from(body.code, 'base64').toString()
             )
-          : undefined
+          : undefined,
+        reconnectedBy
       );
 
     this._refreshIntegrationService

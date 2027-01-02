@@ -43,6 +43,289 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
     }) as any;
 
   describe('IntegrationRepository atomic transition guards', () => {
+    it('createOrUpdateIntegration keeps the stored refresh token when there is no new one', async () => {
+      const model = {
+        upsert: jest.fn().mockResolvedValue({ id: 'int-1' }),
+        findFirst: jest.fn().mockResolvedValue({ rootInternalId: 'member' }),
+        updateMany: jest.fn(),
+      };
+      const repository = new IntegrationRepository(
+        { model: { integration: model } } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any
+      );
+      const save = async (refreshToken?: string) => {
+        await repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          'page-1',
+          'linkedin-page',
+          'token-B',
+          refreshToken,
+          3600
+        );
+        const { create, update } = model.upsert.mock.lastCall[0];
+        return [create, update, model.updateMany.mock.lastCall[0].data];
+      };
+
+      for (const data of await save('refresh-B')) {
+        expect(data).toMatchObject({
+          token: 'token-B',
+          refreshToken: 'refresh-B',
+        });
+      }
+
+      for (const missing of [undefined, '']) {
+        const [create, update, siblings] = await save(missing);
+        expect(create.refreshToken).toBe('');
+        expect(update).not.toHaveProperty('refreshToken');
+        expect(siblings).not.toHaveProperty('refreshToken');
+        expect(update.token).toBe('token-B');
+      }
+    });
+
+    describe('with two admins of the same LinkedIn pages', () => {
+      const row = (page: string, login: string) => ({
+        id: page,
+        providerIdentifier: 'linkedin-page',
+        organizationId: 'org-1',
+        internalId: page,
+        rootInternalId: login as string | null,
+        token: `${login}-old`,
+        refreshToken: `${login}-refresh-old`,
+      });
+      let rows: ReturnType<typeof row>[];
+      let afterRead: () => Promise<unknown>;
+      let afterUpsert: () => Promise<unknown>;
+      let repository: IntegrationRepository;
+
+      const find = (internalId: string) =>
+        rows.find((r) => r.internalId === internalId);
+      const tokens = () =>
+        rows.map((r) => `${r.rootInternalId}: ${r.token}, ${r.refreshToken}`);
+      const reconnect = (page: string, login: string, refreshToken?: string) =>
+        repository.createOrUpdateIntegration(
+          undefined,
+          true,
+          'org-1',
+          'Page',
+          undefined,
+          'social',
+          page,
+          'linkedin-page',
+          `${login}-new`,
+          refreshToken,
+          3600,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          undefined,
+          login
+        );
+
+      beforeEach(() => {
+        rows = [row('a', 'alice'), row('b', 'alice'), row('c', 'bob')];
+        afterRead = async () => undefined;
+        afterUpsert = async () => undefined;
+        const integration = {
+          upsert: async ({ where, create, update }: any) => {
+            let saved = find(where.organizationId_internalId.internalId);
+            if (saved) {
+              Object.assign(saved, update);
+            } else {
+              saved = { id: create.internalId, ...create };
+              rows.push(saved!);
+            }
+            const result = { ...saved };
+            const next = afterUpsert;
+            afterUpsert = async () => undefined;
+            await next();
+            return result;
+          },
+          findFirst: async ({ where }: any) => {
+            const found = find(where.internalId);
+            const result = found ? { ...found } : null;
+            const next = afterRead;
+            afterRead = async () => undefined;
+            await next();
+            return result;
+          },
+          updateMany: async ({ where, data }: any) =>
+            rows
+              .filter(
+                (r) =>
+                  r.id !== where.id.not &&
+                  r.rootInternalId === where.rootInternalId &&
+                  r.providerIdentifier.startsWith(
+                    where.providerIdentifier.startsWith
+                  )
+              )
+              .forEach((r) => Object.assign(r, data)),
+        };
+        repository = new IntegrationRepository(
+          { model: { integration } } as any,
+          {} as any,
+          {} as any,
+          {} as any,
+          {} as any,
+          {} as any
+        );
+      });
+
+      it('shares new tokens only between channels of the same login', async () => {
+        await reconnect('b', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'alice: alice-new, alice-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-old, bob-refresh-old',
+        ]);
+
+        await reconnect('a', 'bob', 'bob-refresh-new');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('keeps a stored refresh token only for the login it came from', async () => {
+        await reconnect('b', 'alice');
+        expect(tokens()[1]).toBe('alice: alice-new, alice-refresh-old');
+
+        await reconnect('a', 'bob');
+        expect(tokens()[0]).toBe('bob: bob-new, ');
+        expect(tokens()[2]).toBe('bob: bob-new, bob-refresh-old');
+      });
+
+      it('does not mix logins when two reconnects overlap', async () => {
+        afterUpsert = () => reconnect('a', 'bob', 'bob-refresh-new');
+        await reconnect('a', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'bob: bob-new, bob-refresh-new',
+          'alice: alice-new, alice-refresh-new',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does not keep the refresh token of a reconnect that lands during a posting refresh', async () => {
+        const service = new RefreshIntegrationService(
+          {
+            getSocialIntegration: () => ({
+              oneTimeToken: true,
+              refreshToken: async () => ({ accessToken: 'alice-late' }),
+            }),
+          } as any,
+          repository as any,
+          {} as any
+        );
+        afterRead = () => reconnect('a', 'bob', 'bob-refresh-new');
+        await service.refresh({ ...rows[0] } as any);
+        expect(tokens()).toEqual([
+          'alice: alice-late, alice-refresh-old',
+          'alice: alice-late, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does not keep the refresh token of a page another admin adds at the same time', async () => {
+        afterRead = () => reconnect('d', 'bob', 'bob-refresh-new');
+        await reconnect('d', 'alice');
+        expect(tokens()[3]).toBe('alice: alice-new, ');
+      });
+
+      it('does not keep the refresh token of an old page without a recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await reconnect('a', 'bob');
+        expect(tokens()[0]).toBe('bob: bob-new, ');
+      });
+
+      it('shares tokens with personal LinkedIn channels but not with other platforms', async () => {
+        rows[0].providerIdentifier = 'linkedin';
+        rows[1].providerIdentifier = 'telegram';
+        rows.push(row('d', 'alice'));
+        await reconnect('d', 'alice', 'alice-refresh-new');
+        expect(tokens()).toEqual([
+          'alice: alice-new, alice-refresh-new',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-old, bob-refresh-old',
+          'alice: alice-new, alice-refresh-new',
+        ]);
+      });
+
+      const lateRefresh = async (refreshToken?: string) => {
+        const provider = {
+          oneTimeToken: true,
+          refreshToken: jest.fn(async () => {
+            await reconnect('a', 'bob', 'bob-refresh-new');
+            return {
+              accessToken: 'alice-late',
+              refreshToken,
+              expiresIn: 3600,
+            };
+          }),
+        };
+        const service = new RefreshIntegrationService(
+          { getSocialIntegration: () => provider } as any,
+          repository as any,
+          {} as any
+        );
+        await service.refresh({ ...rows[0] } as any);
+      };
+
+      it('does not give a late posting refresh to the channels of the new login', async () => {
+        await lateRefresh('alice-refresh-late');
+        expect(tokens()).toEqual([
+          'alice: alice-late, alice-refresh-late',
+          'alice: alice-late, alice-refresh-late',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('does the same when the page had no recorded login', async () => {
+        rows[0].rootInternalId = null;
+        await lateRefresh('alice-refresh-late');
+        expect(tokens()).toEqual([
+          'a: alice-late, alice-refresh-late',
+          'alice: alice-old, alice-refresh-old',
+          'bob: bob-new, bob-refresh-new',
+        ]);
+      });
+
+      it('keeps the stored refresh token when posting gets no new one', async () => {
+        for (const login of ['alice', null]) {
+          rows[1].rootInternalId = login;
+          const service = new RefreshIntegrationService(
+            {
+              getSocialIntegration: () => ({
+                oneTimeToken: true,
+                refreshToken: async () => ({ accessToken: 'renewed' }),
+              }),
+            } as any,
+            repository as any,
+            {} as any
+          );
+          await service.refresh({ ...rows[1] } as any);
+          expect(rows[1]).toMatchObject({
+            token: 'renewed',
+            refreshToken: 'alice-refresh-old',
+          });
+        }
+      });
+
+      it('remembers the login of a page that has to be created again', async () => {
+        await reconnect('d', 'bob', 'bob-refresh-new');
+        expect(find('d')).toMatchObject({ rootInternalId: 'bob' });
+      });
+    });
+
     it('saveRefreshedTokens only replaces the old tokens and keeps the reconnect step', async () => {
       const updateMany = jest.fn().mockResolvedValue({ count: 1 });
       const repository = new IntegrationRepository(
@@ -390,6 +673,7 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       const ytIntegration = makeIntegration({
         id: 'yt-1',
         providerIdentifier: 'youtube',
+        rootInternalId: 'google-user',
       });
 
       integrationRepository.needsToBeRefreshed.mockResolvedValue([
@@ -438,6 +722,10 @@ describe('Refresh notification deduplication and non-refreshable tokens', () => 
       expect(
         integrationRepository.createOrUpdateIntegration
       ).toHaveBeenCalledTimes(1);
+      // The last argument says which login the tokens belong to.
+      expect(
+        integrationRepository.createOrUpdateIntegration.mock.calls[0][16]
+      ).toBe('google-user');
     });
 
     it('checkAnalytics skips unavailable integrations, avoids proactive refresh on page tokens, and bounds RefreshToken retry', async () => {

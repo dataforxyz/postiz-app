@@ -24,6 +24,7 @@ module.exports = {
     '<rootDir>/apps/orchestrator/src/workflows/post-workflows/post.workflow.v1.0.5.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/api-tokens/api-token.service.spec.ts',
     '<rootDir>/libraries/nestjs-libraries/src/database/prisma/posts/posts.service.spec.ts',
+    '<rootDir>/apps/backend/src/api/routes/no.auth.integrations.controller.spec.ts',
     '<rootDir>/apps/backend/src/services/auth/permissions/scope.guard.spec.ts',
     '<rootDir>/apps/backend/src/services/auth/instance-admin.middleware.spec.ts',
     '<rootDir>/apps/backend/src/public-api/routes/v1/public.integrations.controller.spec.ts',

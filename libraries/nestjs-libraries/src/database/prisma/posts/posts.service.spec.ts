@@ -588,6 +588,32 @@ describe('PostsService', () => {
     });
   });
 
+  it('getMissingContent returns nothing when a refresh fails temporarily', async () => {
+    const missing = jest.fn();
+    integrationManager.getSocialIntegration.mockReturnValue({ missing });
+    postRepository.getPostById.mockResolvedValue({
+      id: 'post-1',
+      releaseId: 'missing',
+      integrationId: 'int-1',
+      integration: {
+        id: 'int-1',
+        providerIdentifier: 'tiktok',
+        token: 'token-A',
+        tokenExpiration: new Date('2026-02-28T22:12:41.574Z'),
+      },
+    });
+    refreshIntegrationService.refreshForAnalytics.mockRejectedValue(
+      new TypeError('fetch failed')
+    );
+
+    await expect(service.getMissingContent('org-1', 'post-1')).resolves.toEqual(
+      []
+    );
+    expect(missing).not.toHaveBeenCalled();
+    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(integrationService.disconnectChannel).not.toHaveBeenCalled();
+  });
+
   it('getMissingContent skips unavailable integrations and bounds RefreshToken retry', async () => {
     const missing = jest.fn();
     integrationManager.getSocialIntegration.mockReturnValue({
@@ -614,7 +640,9 @@ describe('PostsService', () => {
       []
     );
     expect(integrationManager.getSocialIntegration).not.toHaveBeenCalled();
-    expect(refreshIntegrationService.refresh).not.toHaveBeenCalled();
+    expect(
+      refreshIntegrationService.refreshForAnalytics
+    ).not.toHaveBeenCalled();
     expect(missing).not.toHaveBeenCalled();
 
     // Active integration whose missing() throws RefreshToken even after refresh() returns a new token:
@@ -622,7 +650,7 @@ describe('PostsService', () => {
     missing.mockRejectedValue(
       new RefreshToken('youtube', '{}', { message: 'expired' } as any)
     );
-    refreshIntegrationService.refresh.mockResolvedValueOnce({
+    refreshIntegrationService.refreshForAnalytics.mockResolvedValueOnce({
       accessToken: 'fresh-token',
     });
     postRepository.getPostById.mockResolvedValue({
@@ -645,7 +673,9 @@ describe('PostsService', () => {
     await expect(
       service.getMissingContent('org-1', 'post-2', false, ['int-2'])
     ).resolves.toEqual([]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(missing).toHaveBeenCalledTimes(2);
 
     // If a concurrent reconnect replaced token-A with token-B (even with an expired date),
@@ -693,7 +723,9 @@ describe('PostsService', () => {
     await expect(
       service.getMissingContent('org-1', 'post-2', false, ['int-2'])
     ).resolves.toEqual([{ id: 'yt-vid', url: 'https://youtu.be/yt-vid' }]);
-    expect(refreshIntegrationService.refresh).toHaveBeenCalledTimes(1);
+    expect(refreshIntegrationService.refreshForAnalytics).toHaveBeenCalledTimes(
+      1
+    );
     expect(missing).toHaveBeenNthCalledWith(2, 'yt-1', 'token-B');
   });
 });

@@ -145,6 +145,18 @@ function isTikTokScopeError(err: unknown) {
   );
 }
 
+// What TikTok documents. Too short only costs an extra refresh, while too long
+// means using a dead token.
+const DEFAULT_TOKEN_LIFETIME = 2 * 60 * 60;
+
+// Anything outside a minute to a year is not a believable answer.
+const tokenLifetime = (expiresIn: unknown) => {
+  const seconds = Math.floor(Number(expiresIn));
+  return seconds >= 60 && seconds <= 365 * 24 * 60 * 60
+    ? seconds
+    : DEFAULT_TOKEN_LIFETIME;
+};
+
 @Rules(
   'TikTok can have one video or one picture or multiple pictures, it cannot be without an attachment'
 )
@@ -392,19 +404,20 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       refresh_token: refreshToken,
     };
 
-    const { access_token, refresh_token, ...all } = await readRefreshedTokens(
-      await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        method: 'POST',
-        body: new URLSearchParams(value).toString(),
-      })
-    );
+    const { access_token, refresh_token, expires_in } =
+      await readRefreshedTokens(
+        await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          method: 'POST',
+          body: new URLSearchParams(value).toString(),
+        })
+      );
     const scopes = this.scopes;
     const tokens = {
       refreshToken: refresh_token,
-      expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
+      expiresIn: tokenLifetime(expires_in),
       accessToken: access_token,
     };
 
@@ -488,7 +501,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
     };
 
     const scopes = this.scopes;
-    const { access_token, refresh_token, scope } = await (
+    const { access_token, refresh_token, expires_in, scope } = await (
       await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -523,7 +536,7 @@ export class TiktokProvider extends SocialAbstract implements SocialProvider {
       name: display_name,
       accessToken: access_token,
       refreshToken: refresh_token,
-      expiresIn: dayjs().add(23, 'hours').unix() - dayjs().unix(),
+      expiresIn: tokenLifetime(expires_in),
       picture: avatar_url,
       username: username,
     };

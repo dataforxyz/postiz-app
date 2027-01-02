@@ -241,7 +241,8 @@ export class IntegrationRepository {
     isBetweenSteps = false,
     refresh?: string,
     timezone?: number,
-    customInstanceDetails?: string
+    customInstanceDetails?: string,
+    rootInternalId?: string
   ) {
     const postTimes = timezone
       ? {
@@ -252,6 +253,24 @@ export class IntegrationRepository {
           ]),
         }
       : {};
+    // Platforms may leave it out when the stored one is still valid.
+    const newRefreshToken = refreshToken ? { refreshToken } : {};
+    let ownRefreshToken: { refreshToken?: string } = newRefreshToken;
+    if (rootInternalId && !refreshToken) {
+      // A stored one from another login would bring that login back. Old
+      // channels have no login recorded, so they only match themselves. The one
+      // read here is written back, because another admin may reconnect the page
+      // before the save below, and theirs must not end up under this login.
+      const stored = await this._integration.model.integration.findFirst({
+        where: { organizationId: org, internalId },
+        select: { rootInternalId: true, refreshToken: true },
+      });
+      const sameLogin =
+        (stored?.rootInternalId || internalId) === rootInternalId;
+      ownRefreshToken = {
+        refreshToken: (sameLogin && stored?.refreshToken) || '',
+      };
+    }
     const upsert = await this._integration.model.integration.upsert({
       where: {
         organizationId_internalId: {
@@ -275,7 +294,7 @@ export class IntegrationRepository {
         ...postTimes,
         organizationId: org,
         refreshNeeded: false,
-        rootInternalId: internalId,
+        rootInternalId: rootInternalId || internalId,
         ...(customInstanceDetails ? { customInstanceDetails } : {}),
         additionalSettings: additionalSettings
           ? JSON.stringify(additionalSettings)
@@ -286,6 +305,9 @@ export class IntegrationRepository {
           ? { additionalSettings: JSON.stringify(additionalSettings) }
           : {}),
         ...(customInstanceDetails ? { customInstanceDetails } : {}),
+        // The login these tokens belong to. Another admin may have reconnected
+        // the page, and only channels behind the same login may share tokens.
+        ...(rootInternalId ? { rootInternalId } : {}),
         type: type as any,
         ...(!refresh
           ? {
@@ -296,7 +318,7 @@ export class IntegrationRepository {
         profile: username,
         providerIdentifier: provider,
         token,
-        refreshToken,
+        ...ownRefreshToken,
         ...(expiresIn
           ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
           : {}),
@@ -308,26 +330,18 @@ export class IntegrationRepository {
     });
 
     if (oneTimeToken) {
-      const rootId =
-        (
-          await this._integration.model.integration.findFirst({
-            where: {
-              organizationId: org,
-              internalId: internalId,
-            },
-          })
-        )?.rootInternalId || internalId;
-
       await this._integration.model.integration.updateMany({
         where: {
           id: {
             not: upsert.id,
           },
-          rootInternalId: rootId,
+          rootInternalId: upsert.rootInternalId || internalId,
+          // "linkedin" and "linkedin-page" share logins, other platforms do not.
+          providerIdentifier: { startsWith: provider.split('-')[0] },
         },
         data: {
           token,
-          refreshToken,
+          ...newRefreshToken,
           refreshNeeded: false,
           ...(expiresIn
             ? { tokenExpiration: new Date(Date.now() + expiresIn * 1000) }
